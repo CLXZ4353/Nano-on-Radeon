@@ -41,7 +41,7 @@ Build from this branch with Git and Rust installed and a working Vulkan driver. 
 `mmproj-Nano-95B-A7B-F16.gguf`. Weights are supplied separately.
 
 ```bash
-git clone --branch mistral-nano-rx7800xt https://github.com/CLXZ4353/RustingStrata.git "$HOME/rustingstrata-fix"
+git clone --branch mistral-nano-rx7800xt https://github.com/CLXZ4353/Nano-on-Radeon.git "$HOME/rustingstrata-fix"
 cd "$HOME/rustingstrata-fix"
 cargo build --release --bin rustingstrata
 export NEMO_DIR="$HOME/qwen4-strata/models-mistral-gyro"
