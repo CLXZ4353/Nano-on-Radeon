@@ -7,7 +7,11 @@ layout(constant_id = 1) const uint BS = 128;
 layout(constant_id = 2) const uint WG = 128;
 layout(local_size_x_id = 2) in;
 #include "common.glsl"
-layout(push_constant) uniform P { F32 x; F32 u; F32 s; U32 perm; F32 o; uint n; float scale; } p;
+layout(push_constant) uniform P { F32 x; F32 u; F32 s; U32 perm; F32 o; uint n; float scale;
+#ifdef NEMO_RELU
+    float lim;
+#endif
+} p;
 shared float sh[BS];
 
 void main() {
@@ -16,6 +20,11 @@ void main() {
         uint c = c0 + j;
         float v = p.x.v[r + (uint64_t(p.perm) != 0 ? p.perm.v[c] : c)];
         if (uint64_t(p.u) != 0) v = silu(v) * p.u.v[r + c];
+#ifdef NEMO_RELU
+        if (p.lim > 0.0) v = p.lim * tanh(v / p.lim);
+        v = max(v, 0.0);
+        v = v * v;
+#endif
         sh[j] = v * p.s.v[c];
     }
     barrier();

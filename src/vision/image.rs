@@ -329,6 +329,75 @@ pub fn muse_glimmer_target_size(img_w: usize, img_h: usize, patch_hw: usize, max
 }
 
 /// Pillow-compatible separable Lanczos (support 3, 22-bit fixed point), matching `mtmd_image.cpp::resize_pillow`.
+/// Bicubic resize (PIL kernel a=-0.5, support widened when shrinking, 8-bit rounding after each pass),
+/// matching mistral_common's ImageEncoder as used by the Pixtral projector.
+pub fn resize_bicubic(src: &Rgb, width: usize, height: usize) -> Rgb {
+    let (sw, sh) = (src.width() as usize, src.height() as usize);
+    if (sw, sh) == (width, height) { return src.clone(); }
+    fn cubic(x: f64) -> f64 {
+        let a = -0.5;
+        let x = x.abs();
+        if x < 1.0 { ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0 }
+        else if x < 2.0 { (((x - 5.0) * x + 8.0) * x - 4.0) * a }
+        else { 0.0 }
+    }
+    fn coeffs(inp: usize, out: usize) -> (Vec<usize>, Vec<usize>, Vec<f64>, usize) {
+        let scale = inp as f64 / out as f64;
+        let fscale = scale.max(1.0);
+        let support = 2.0 * fscale;
+        let ksize = support.ceil() as usize * 2 + 1;
+        let (mut lo, mut cnt, mut w) = (vec![0usize; out], vec![0usize; out], vec![0f64; out * ksize]);
+        for i in 0..out {
+            let c = (i as f64 + 0.5) * scale;
+            let mut x0 = (c - support + 0.5) as i64;
+            if x0 < 0 { x0 = 0; }
+            let mut x1 = (c + support + 0.5) as i64;
+            if x1 > inp as i64 { x1 = inp as i64; }
+            let mut tot = 0.0;
+            for x in x0..x1 {
+                let v = cubic((x as f64 - c + 0.5) / fscale);
+                w[i * ksize + (x - x0) as usize] = v;
+                tot += v;
+            }
+            if tot != 0.0 { for x in x0..x1 { w[i * ksize + (x - x0) as usize] /= tot; } }
+            lo[i] = x0 as usize;
+            cnt[i] = (x1 - x0).max(0) as usize;
+        }
+        (lo, cnt, w, ksize)
+    }
+    let clip8 = |v: f64| -> u8 { (v + 0.5).floor().clamp(0.0, 255.0) as u8 };
+    let raw = src.as_raw();
+    let tmp: Vec<u8> = if sw == width { raw.clone() } else {
+        let (lo, cnt, w, ks) = coeffs(sw, width);
+        let mut out = vec![0u8; sh * width * 3];
+        for y in 0..sh {
+            for x in 0..width {
+                for c in 0..3 {
+                    let mut s = 0.0;
+                    for t in 0..cnt[x] { s += w[x * ks + t] * raw[(y * sw + lo[x] + t) * 3 + c] as f64; }
+                    out[(y * width + x) * 3 + c] = clip8(s);
+                }
+            }
+        }
+        out
+    };
+    let bytes: Vec<u8> = if sh == height { tmp } else {
+        let (lo, cnt, w, ks) = coeffs(sh, height);
+        let mut out = vec![0u8; height * width * 3];
+        for y in 0..height {
+            for x in 0..width {
+                for c in 0..3 {
+                    let mut s = 0.0;
+                    for t in 0..cnt[y] { s += w[y * ks + t] * tmp[((lo[y] + t) * width + x) * 3 + c] as f64; }
+                    out[(y * width + x) * 3 + c] = clip8(s);
+                }
+            }
+        }
+        out
+    };
+    RgbImage::from_raw(width as u32, height as u32, bytes).expect("bicubic resize: buffer size")
+}
+
 pub fn resize_lanczos(src: &Rgb, width: usize, height: usize) -> anyhow::Result<Rgb> {
     const PRECISION_BITS: i32 = 22;
     let (sw, sh) = (src.width() as usize, src.height() as usize);

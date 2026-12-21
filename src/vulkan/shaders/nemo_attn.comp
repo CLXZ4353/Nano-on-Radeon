@@ -1,9 +1,10 @@
 #version 460
 layout(local_size_x = 256) in;
 #include "common.glsl"
+#include "nemo_cache.glsl"
 // NemoChonk attention, one token: workgroup = query head. One K/V head, no positions, softmax over the n cached keys
 // (n <= 2048: while the indexer would keep every key). q [nh * hd], caches [n * hd] (f16-rounded f32), o [nh * hd].
-layout(push_constant) uniform P { F32 q; F32 kc; F32 vc; F32 o; uint n; uint hd; float scale; } p;
+layout(push_constant) uniform P { F32 q; CACHE kc; CACHE vc; F32 o; uint n; uint hd; float scale; } p;
 shared float sc[2048];
 shared float red[32];
 float block_max(float v) {
@@ -21,7 +22,7 @@ void main() {
     // Scores: a warp takes every nw-th key, its lanes the head's elements.
     for (uint j = warp; j < n; j += nw) {
         float s = 0.0;
-        for (uint e = lane; e < hd; e += 32) s += p.q.v[h * hd + e] * p.kc.v[j * hd + e];
+        for (uint e = lane; e < hd; e += 32) s += p.q.v[h * hd + e] * LOAD(p.kc.v[j * hd + e]);
         s = warp_sum(s);
         if (lane == 0) sc[j] = s * p.scale;
     }
@@ -35,7 +36,7 @@ void main() {
     barrier();
     if (t < hd) {
         float acc = 0.0;
-        for (uint j = 0; j < n; j++) acc += fdiv(sc[j], z) * p.vc.v[j * hd + t];
+        for (uint j = 0; j < n; j++) acc += fdiv(sc[j], z) * LOAD(p.vc.v[j * hd + t]);
         p.o.v[h * hd + t] = acc;
     }
 }

@@ -1,0 +1,16 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Layer norm with weight and bias, as deepseek::ops::layer_norm: o = (x - mean) / sqrt(var + eps) * w + b.
+// One workgroup over n values (the indexer query norm of a NemoChonk attention layer).
+layout(push_constant) uniform P { F32 x; F32 w; F32 b; F32 o; uint n; float eps; } p;
+void main() {
+    uint t = gl_LocalInvocationID.x, n = p.n;
+    float s = 0.0;
+    for (uint i = t; i < n; i += 256) s += p.x.v[i];
+    float mean = block_sum(s) / float(n);
+    float q = 0.0;
+    for (uint i = t; i < n; i += 256) { float v = p.x.v[i] - mean; q += v * v; }
+    float inv = fdiv(1.0, sqrt_(block_sum(q) / float(n) + p.eps));
+    for (uint i = t; i < n; i += 256) p.o.v[i] = (p.x.v[i] - mean) * inv * p.w.v[i] + p.b.v[i];
+}

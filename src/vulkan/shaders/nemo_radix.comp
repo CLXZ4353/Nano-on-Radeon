@@ -1,0 +1,100 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// One long decode query. Passes 0..7 narrow the threshold one byte at a
+// time. Passes 8..10 count, prefix and write winners in causal order.
+layout(push_constant) uniform P { U32 scores; U32 ids; uint n; uint pass; } p;
+shared uint bins[2048];
+void main() {
+    uint i = gl_LocalInvocationID.x, g = gl_WorkGroupID.x;
+    uint base = p.n, state = base + 65536;
+    uint threshold = p.pass < 2 ? 0 : p.scores.v[state];
+    uint rank = p.pass < 2 ? 2048 : p.scores.v[state+1];
+    if (p.pass < 8) {
+        uint shift = 24 - (p.pass / 2) * 8;
+        if ((p.pass & 1) == 0) {
+            for (uint j = i; j < 2048; j += 256) bins[j] = 0;
+            barrier();
+            uint mask = ~(0xffffffffu >> (24 - shift));
+            for (uint j = g*256+i; j < p.n; j += 65536) {
+                uint v = p.scores.v[j];
+                if ((v & mask) == threshold) atomicAdd(bins[((v >> shift) & 255)*8+(i&7)], 1);
+            }
+            barrier();
+            uint sum = 0;
+            for (uint j = 0; j < 8; ++j) sum += bins[i*8+j];
+            p.scores.v[base + g*256+i] = sum;
+        } else {
+            uint total = 0;
+            for (uint j = 0; j < 256; j += 16) {
+                [[unroll]] for (uint t = 0; t < 16; ++t)
+                    total += p.scores.v[base+(j+t)*256+i];
+            }
+            // Inclusive suffix sum locates the unique bin containing rank.
+            bins[i] = total;
+            barrier();
+            for (uint step = 1; step < 256; step *= 2) {
+                uint x = bins[i] + (i+step < 256 ? bins[i+step] : 0);
+                barrier();
+                bins[i] = x;
+                barrier();
+            }
+            uint higher = bins[i] - total;
+            if (higher < rank && rank <= bins[i]) {
+                p.scores.v[state] = threshold | (i << shift);
+                p.scores.v[state+1] = rank - higher;
+            }
+        }
+        return;
+    }
+    if (p.pass == 9) {
+        uint counts = p.scores.v[base+i];
+        bins[i] = counts & 65535;
+        bins[256+i] = counts >> 16;
+        barrier();
+        for (uint step = 1; step < 256; step *= 2) {
+            uint gt = bins[i] + (i >= step ? bins[i-step] : 0);
+            uint eq = bins[256+i] + (i >= step ? bins[256+i-step] : 0);
+            barrier();
+            bins[i] = gt;
+            bins[256+i] = eq;
+            barrier();
+        }
+        uint used = min(rank, bins[256+i] - (counts >> 16));
+        uint take = min(rank - used, counts >> 16);
+        uint offset = bins[i] - (counts & 65535) + used;
+        p.scores.v[base+i] = offset | (take << 16);
+        return;
+    }
+    // Each group owns at most 1024 keys. The two 16-bit counts cannot carry.
+    uint start = (g*256+i)*4;
+    uint count = 0;
+    for (uint j = start; j < min(p.n,start+4); ++j) {
+        uint v = p.scores.v[j];
+        count += uint(v > threshold) + (uint(v == threshold) << 16);
+    }
+    bins[i] = count;
+    barrier();
+    for (uint step = 1; step < 256; step *= 2) {
+        uint x = bins[i] + (i >= step ? bins[i-step] : 0);
+        barrier();
+        bins[i] = x;
+        barrier();
+    }
+    if (p.pass == 8) {
+        if (i == 255) p.scores.v[base+g] = bins[i];
+        return;
+    }
+    uint before = bins[i] - count;
+    uint group = p.scores.v[base+g];
+    uint used = min(group >> 16, before >> 16);
+    uint pos = (group & 65535) + (before & 65535) + used;
+    uint left = (group >> 16) - used;
+    for (uint j = start; j < min(p.n,start+4); ++j) {
+        uint v = p.scores.v[j];
+        if (v > threshold || (v == threshold && left > 0)) {
+            p.ids.v[pos++] = j;
+            if (v == threshold) --left;
+        }
+    }
+}

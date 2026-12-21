@@ -1,0 +1,27 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Ten selected experts, 768 channels. Keep the two addition orders of the
+// mixed CPU/GPU path. Each subgroup reads contiguous channels of a row.
+layout(push_constant) uniform P {
+    F32 rows; U32 order; F32 weights; F32 norm; F32 outv; uint gpu; float eps;
+} p;
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    precise float sum[3];
+    for (uint c = 0; c < 3; c++) sum[c] = 0.;
+    for (uint j = 0; j < 10; j++) {
+        uint row = p.order.v[j];
+        float w = p.weights.v[j];
+        [[unroll]] for (uint c = 0; c < 3; c++) {
+            float v = p.rows.v[row*768 + c*256 + lane];
+            sum[c] = j < p.gpu ? fma(w, v, sum[c]) : sum[c] + w * v;
+        }
+    }
+    float ms = block_sum(sum[0]*sum[0] + sum[1]*sum[1] + sum[2]*sum[2]) / 768.;
+    float inv = fdiv(1., sqrt_(ms + p.eps));
+    for (uint c = 0; c < 3; c++) {
+        uint i = c*256 + lane;
+        p.outv.v[i] = sum[c] * inv * p.norm.v[i];
+    }
+}

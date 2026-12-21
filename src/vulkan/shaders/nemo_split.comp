@@ -1,0 +1,63 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// One query, 256 channels. Each of 32 workgroups per head reduces up to
+// 64 keys. Store the unnormalized numerator, maximum and partition sum.
+layout(push_constant) uniform P {
+    F32 q; U16 kc; U16 vc; U32 ids; F32 o; F32 tmp; uint n;
+} p;
+shared float w[64];
+shared uint sel[64];
+shared float red[8];
+float max256(float v) {
+    for (uint o = 16; o > 0; o >>= 1) v = max(v, subgroupShuffleXor(v, o));
+    if (LANE == 0) red[WARP] = v;
+    barrier();
+    float m = -3.0e38;
+    for (uint i = 0; i < 8; ++i) m = max(m, red[i]);
+    return m;
+}
+void main() {
+    uint d = gl_LocalInvocationID.x, h = gl_WorkGroupID.x, c = gl_WorkGroupID.y;
+    uint base = (h * 32 + c) * 260;
+#ifdef REDUCE
+    // Merge the 32 softmaxes after shifting them to the same maximum.
+    float local = d < 32 ? p.tmp.v[base + 260*d + 256] : -3.0e38;
+    float m = max256(local);
+    float e = d < 32 ? expf_(local - m) : 0.;
+    float z = block_sum(d < 32 ? e * p.tmp.v[base + 260*d + 257] : 0.);
+    if (d < 32) w[d] = fdiv(e, z);
+    barrier();
+    float v = 0.;
+    [[unroll]] for (uint j = 0; j < 32; ++j) v += w[j] * p.tmp.v[base + j*260 + d];
+    p.o.v[h*256 + d] = v;
+#else
+    uint first = c * p.n / 32, n = (c+1) * p.n / 32 - first;
+    if (d < n) sel[d] = uint64_t(p.ids) == 0 ? first + d : p.ids.v[first + d];
+    barrier();
+    for (uint j = WARP; j < n; j += 8) {
+        float s = 0.;
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            uint a = LANE + i*32;
+            s += p.q.v[h*256 + a] * unpackHalf2x16(uint(p.kc.v[sel[j]*256 + a])).x;
+        }
+        s = warp_sum(s);
+        if (LANE == 0) w[j] = s * 0.0625;
+    }
+    barrier();
+    float m = max256(d < n ? w[d] : -3.0e38);
+    float e = d < n ? expf_(w[d] - m) : 0.;
+    float z = block_sum(e);
+    if (d < n) w[d] = e;
+    if (d == 0) { p.tmp.v[base+256] = m; p.tmp.v[base+257] = z; }
+    barrier();
+    float v = 0.;
+    uint j = 0;
+    for (; j+8 <= n; j += 8) {
+        [[unroll]] for (uint t = 0; t < 8; ++t)
+            v += w[j+t] * unpackHalf2x16(uint(p.vc.v[sel[j+t]*256 + d])).x;
+    }
+    for (; j < n; ++j) v += w[j] * unpackHalf2x16(uint(p.vc.v[sel[j]*256 + d])).x;
+    p.tmp.v[base+d] = v;
+#endif
+}

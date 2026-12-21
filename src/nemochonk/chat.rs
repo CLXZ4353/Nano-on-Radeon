@@ -59,7 +59,7 @@ pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> Result<String> {
     ensure!(EFFORTS.contains(&effort), "reasoning_effort should be one of low, high, max, got {effort:?}");
     let text = msg_text;
     let think = |m: &Msg| m.reasoning.as_deref().filter(|r| !r.is_empty()).map_or(String::new(), |r| format!("{THINK}{r}{THINK_END}"));
-    ensure!(msgs.iter().all(|m| m.images.is_empty()), "images are not supported for nemochonk");
+    ensure!(msgs.iter().all(|m| m.images.is_empty() || m.role == "user"), "images are supported on user messages only");
     let mut s = String::from("<s>");
     let sys = msgs.first().filter(|m| m.role == "system");
     if let Some(m) = sys { s += &format!("[SYSTEM_PROMPT]{}{}[/SYSTEM_PROMPT]", think(m), text(m)); }
@@ -68,7 +68,7 @@ pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> Result<String> {
     let rest = &msgs[sys.is_some() as usize..];
     for (i, m) in rest.iter().enumerate() {
         match m.role.as_str() {
-            "user" => s += &format!("[INST]{}[/INST]", text(m)),
+            "user" => s += &format!("[INST]{}[/INST]", if m.images.is_empty() { text(m) } else { m.content.replace(crate::chat::IMAGE_MARK, "[IMG]") }),
             "assistant" if i + 1 == rest.len() && m.calls.is_empty() => {
                 let r = m.reasoning.as_deref().unwrap_or("");
                 s += &if continues_thinking(msgs) { format!("{THINK}{r}") } else { format!("{THINK}{r}{THINK_END}{}", text(m)) };
@@ -239,10 +239,283 @@ fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
     }
 }
 
+
+/// Longest suffix of `hist` (at least 3 tokens) that occurred earlier, via the trigram index:
+/// the continuation tokens after the matched occurrence (up to `max_d`).
+fn suffix_draft(hist: &[u32], index: &std::collections::HashMap<(u32, u32, u32), Vec<usize>>, max_d: usize) -> Vec<u32> {
+    let n = hist.len();
+    if n < 4 { return vec![]; }
+    let key = (hist[n - 3], hist[n - 2], hist[n - 1]);
+    let Some(cands) = index.get(&key) else { return vec![] };
+    let mut best: Option<(usize, usize)> = None;
+    for &e in cands {
+        if e + 1 >= n { continue; }
+        let mut l = 3usize;
+        while l < n && e >= l && hist[n - 1 - l] == hist[e - l] { l += 1; }
+        if best.is_none_or(|(bl, _)| l > bl) { best = Some((l, e)); }
+    }
+    let Some((_, e)) = best else { return vec![] };
+    hist[e + 1..(e + 1 + max_d).min(n)].to_vec()
+}
+
+/// Speculative `decode`: sample a guaranteed token, draft a few more from the token suffix,
+/// verify them in one batched forward, and roll back on the first rejection. Acceptance is
+/// exact speculative sampling (greedy: argmax must match), so the output distribution is
+/// unchanged. Falls back to plain steps when a grammar or forced call intervenes, when the
+/// thinking budget would fire mid-round, or when drafts stop being accepted.
+fn decode_spec(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool) {
+    let eos = tok.eos_ids();
+    let (mut parts, mut out) = (Parts::new(tok), vec![]);
+    if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
+    think_or_grammar(smp, tok, steer.think_open);
+    let prev_host = m.force_host();
+    let mut hist: Vec<u32> = m.toks.clone();
+    let mut index: std::collections::HashMap<(u32, u32, u32), Vec<usize>> = Default::default();
+    for i in 2..hist.len() { index.entry((hist[i - 2], hist[i - 1], hist[i])).or_default().push(i); }
+    macro_rules! push_hist {
+        ($t:expr) => {{ let t = $t; hist.push(t); let l = hist.len(); if l >= 3 { index.entry((hist[l - 3], hist[l - 2], hist[l - 1])).or_default().push(l - 1); } }};
+    }
+    macro_rules! rand01 {
+        () => {{
+            let mut r = smp.rng;
+            r ^= r << 13; r ^= r >> 7; r ^= r << 17;
+            smp.rng = if r == 0 { 1 } else { r };
+            (smp.rng >> 11) as f64 / (1u64 << 53) as f64
+        }};
+    }
+    let mut i = 0usize;
+    let mut ema = 3.0f32;
+    let mut rounds = 0usize;
+    let mut spec_on = true;
+    let result = 'outer: loop {
+        if i >= n { break (out, false); }
+        let budget_force = steer.budget > 0 && parts.part == Part::Think && steer.think_n >= steer.budget && steer.queue.is_empty();
+        if !spec_on || budget_force || smp.limit.is_some() || steer.call.is_some() {
+            let next = match steer.next(i, parts.part, &mut logits) {
+                Some(t) => { smp.note(t as usize); t }
+                None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+            };
+            if eos.contains(&next) { break 'outer (out, true); }
+            out.push(next);
+            crate::term::decoded(1);
+            let was = parts.part;
+            if !parts.push(tok, next, &mut piece) { break 'outer (out, false); }
+            steer.took(next, was, parts.part, smp);
+            push_hist!(next);
+            i += 1;
+            if i < n { logits = m.step(next); }
+            continue 'outer;
+        }
+        // MTP round: the draft head proposes a chain from the last fed token and its hidden
+        // state; the main model verifies the whole chain in one batched forward.
+        if m.has_mtp() && m.last_hidden.is_some() && steer.queue.is_empty()
+            && std::env::var_os("STRATA_NEMO_NOMTP").is_none() && i < n
+        {
+            let depth: usize = std::env::var("STRATA_NEMO_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+            let t_round = std::time::Instant::now();
+            let room = n - i;
+            let k_draft = room.min(depth.max(1));
+            let mtp_snap = m.mtp_snapshot();
+            let t_draft = std::time::Instant::now();
+            let mut drafts: Vec<u32> = Vec::with_capacity(k_draft);
+            let mut qs: Vec<Vec<(usize, f32)>> = Vec::with_capacity(k_draft);
+            let mut cur_tok = *hist.last().unwrap();
+            let prev_hidden = m.last_hidden.clone().unwrap();
+            let mut hid = prev_hidden.clone();
+            for _ in 0..k_draft {
+                let (lg, hout) = m.mtp_step(cur_tok, &hid);
+                let mut q_smp = smp.clone();
+                let qp = q_smp.probs_mut(&mut lg.clone());
+                let tot: f32 = qp.iter().map(|&(_, p)| p).sum();
+                let mut u = (rand01!() as f32) * tot;
+                let mut d = qp.last().map(|&(tt, _)| tt as u32).unwrap_or(0);
+                for &(tt, pp) in &qp { if u < pp { d = tt as u32; break; } u -= pp; }
+                drafts.push(d);
+                qs.push(qp);
+                cur_tok = d;
+                hid = hout;
+            }
+            let draft_ms = t_draft.elapsed().as_secs_f64() * 1e3;
+            let snap = m.snapshot();
+            let t_verify = std::time::Instant::now();
+            let (all_logits, _) = m.forward_all(&drafts, true);
+            let vocab = all_logits.len() / drafts.len();
+            let mut work = smp.clone();
+            let mut emitted: Vec<u32> = Vec::with_capacity(k_draft + 1);
+            let mut replacement: Option<u32> = None;
+            for (j, &d) in drafts.iter().enumerate() {
+                // Position j predicts the next token, not the input at j.
+                let mut lg = if j == 0 { logits.clone() } else { all_logits[(j - 1) * vocab..j * vocab].to_vec() };
+                if let Some(b) = steer.ban { lg[b as usize] = f32::NEG_INFINITY; }
+                let probs = work.probs_mut(&mut lg);
+                let pd = probs.iter().find(|&&(tt, _)| tt as u32 == d).map(|&(_, pp)| pp).unwrap_or(0.0);
+                let acc = if smp.temp <= 0.0 {
+                    probs.first().is_some_and(|&(tt, _)| tt as u32 == d)
+                } else {
+                    let qd = qs[j].iter().find(|&&(tt, _)| tt as u32 == d).map(|&(_, pp)| pp).unwrap_or(0.0);
+                    qd > 0.0 && (rand01!() as f32) < (pd / qd).min(1.0)
+                };
+                if acc {
+                    work.note(d as usize);
+                    emitted.push(d);
+                } else {
+                    let r = if smp.temp <= 0.0 {
+                        probs.first().map(|&(tt, _)| tt as u32).unwrap_or(d)
+                    } else {
+                        // residual max(0, p - q), normalized
+                        let qget = |tt: usize| qs[j].iter().find(|&&(x, _)| x == tt).map(|&(_, pp)| pp).unwrap_or(0.0);
+                        let mut res: Vec<(u32, f32)> = probs.iter().map(|&(tt, pp)| (tt as u32, (pp - qget(tt)).max(0.0))).collect();
+                        let tot: f32 = res.iter().map(|&(_, pp)| pp).sum();
+                        if tot <= 0.0 { probs.first().map(|&(tt, _)| tt as u32).unwrap_or(d) } else {
+                            let mut u = (rand01!() as f32) * tot;
+                            let mut pick = res.pop().map(|x| x.0).unwrap_or(d);
+                            for (tt, pp) in res { if u < pp { pick = tt; break; } u -= pp; }
+                            pick
+                        }
+                    };
+                    emitted.push(r);
+                    replacement = Some(r);
+                    break;
+                }
+            }
+            rounds += 1;
+            if std::env::var_os("STRATA_NEMO_MTP_STATS").is_some() {
+                eprintln!("MTP round: drafted {} accepted {} draft {:.0} ms verify {:.0} ms total {:.0} ms", drafts.len(), emitted.len() - usize::from(replacement.is_some()), draft_ms, t_verify.elapsed().as_secs_f64() * 1e3, t_round.elapsed().as_secs_f64() * 1e3);
+            }
+            ema = 0.7 * ema + 0.3 * (emitted.len().saturating_sub(1)) as f32;
+            let mut ended = false;
+            let mut stop = false;
+            for &tt in &emitted {
+                if eos.contains(&tt) { ended = true; break; }
+                out.push(tt);
+                crate::term::decoded(1);
+                let was = parts.part;
+                if !parts.push(tok, tt, &mut piece) { stop = true; break; }
+                steer.took(tt, was, parts.part, smp);
+                push_hist!(tt);
+                smp.note(tt as usize);
+                i += 1;
+            }
+            if ended { break 'outer (out, true); }
+            if stop { break 'outer (out, false); }
+            match replacement {
+                Some(_) => {
+                    m.restore(snap);
+                    m.mtp_truncate(mtp_snap);
+                    let (lg, hs) = m.forward_all(&emitted, true);
+                    logits = lg[lg.len() - vocab..].to_vec();
+                    for (tt, hh) in hist[hist.len() - emitted.len() - 1..].iter().zip(
+                        std::iter::once(&prev_hidden).chain(hs.iter()).take(emitted.len())) { let _ = m.mtp_step(*tt, hh); }
+                }
+                None => { logits = all_logits[all_logits.len() - vocab..].to_vec(); }
+            }
+            if rounds >= 3 && ema < 0.5 { spec_on = false; }
+            continue 'outer;
+        }
+        let t0 = match steer.next(i, parts.part, &mut logits) {
+            Some(t) => { smp.note(t as usize); t }
+            None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+        };
+        if eos.contains(&t0) { break 'outer (out, true); }
+        push_hist!(t0);
+        let room = n - i - 1;
+        let mut drafts = if room == 0 { vec![] } else { suffix_draft(&hist, &index, room.min(3)) };
+        if steer.budget > 0 && parts.part == Part::Think && steer.think_n + drafts.len() >= steer.budget { drafts.clear(); }
+        if drafts.is_empty() {
+            out.push(t0);
+            crate::term::decoded(1);
+            let was = parts.part;
+            if !parts.push(tok, t0, &mut piece) { break 'outer (out, false); }
+            steer.took(t0, was, parts.part, smp);
+            i += 1;
+            if i < n { logits = m.step(t0); }
+            continue 'outer;
+        }
+        let snap = m.snapshot();
+        let mut vin: Vec<u32> = Vec::with_capacity(drafts.len() + 1);
+        vin.push(t0);
+        vin.extend_from_slice(&drafts);
+        let (all_logits, _) = m.forward_all(&vin, true);
+        let vocab = all_logits.len() / vin.len();
+        let mut accepted: Vec<u32> = vec![t0];
+        let mut replacement: Option<u32> = None;
+        for (j, &d) in drafts.iter().enumerate() {
+            let mut lg = all_logits[j * vocab..(j + 1) * vocab].to_vec();
+            if let Some(b) = steer.ban { lg[b as usize] = f32::NEG_INFINITY; }
+            let probs = smp.probs_mut(&mut lg);
+            let pd = probs.iter().find(|&&(t, _)| t as u32 == d).map(|&(_, p)| p).unwrap_or(0.0);
+            let acc = if smp.temp <= 0.0 {
+                probs.first().is_some_and(|&(t, _)| t as u32 == d)
+            } else {
+                (rand01!() as f32) < pd
+            };
+            if acc {
+                smp.note(d as usize);
+                accepted.push(d);
+            } else {
+                let r = if smp.temp <= 0.0 {
+                    probs.first().map(|&(t, _)| t as u32).unwrap_or(d)
+                } else {
+                    let tot: f32 = probs.iter().filter(|&&(t, _)| t as u32 != d).map(|&(_, p)| p).sum();
+                    let u = rand01!() * tot as f64;
+                    let mut acc2 = 0.0f64;
+                    let mut pick = d;
+                    for &(t, p) in &probs {
+                        if t as u32 == d { continue; }
+                        acc2 += p as f64;
+                        if u < acc2 { pick = t as u32; break; }
+                    }
+                    pick
+                };
+                smp.note(r as usize);
+                replacement = Some(r);
+                break;
+            }
+        }
+        let n_acc = accepted.len() - 1;
+        ema = 0.7 * ema + 0.3 * n_acc as f32;
+        rounds += 1;
+        if rounds >= 3 && ema < 1.0 { spec_on = false; }
+        let mut produced: Vec<u32> = accepted;
+        if let Some(r) = replacement { produced.push(r); }
+        let mut ended = false;
+        let mut stop = false;
+        for (idx, &t) in produced.iter().enumerate() {
+            if eos.contains(&t) { ended = true; break; }
+            out.push(t);
+            crate::term::decoded(1);
+            let was = parts.part;
+            if !parts.push(tok, t, &mut piece) { stop = true; break; }
+            steer.took(t, was, parts.part, smp);
+            if idx > 0 { push_hist!(t); }
+            i += 1;
+        }
+        if ended { break 'outer (out, true); }
+        if stop { break 'outer (out, false); }
+        if replacement.is_some() {
+            m.restore(snap);
+            let (lg, _) = m.forward_all(&produced, false);
+            logits = lg;
+        } else {
+            logits = all_logits[all_logits.len() - vocab..].to_vec();
+        }
+    };
+    let _ = prev_host;
+    result
+}
+
+fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, logits: Vec<f32>, n: usize, piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool) {
+    if smp.limit.is_none() && steer.call.is_none() && smp.think_temp.is_none() && smp.answer_temp.is_none()
+        && std::env::var_os("STRATA_NEMO_NOSPEC").is_none() {
+        return decode_spec(m, tok, smp, steer, logits, n, piece);
+    }
+    decode_plain(m, tok, smp, steer, logits, n, piece)
+}
+
 /// Samples up to `n` tokens after `logits`, stepping each through the model, with what `steer` forces; `piece` gets
 /// each new piece of text with its part (see `Parts`) and returns false to stop. Returns the tokens and whether the
 /// model ended the reply itself (EOS).
-fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool) {
+fn decode_plain(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool) {
     let eos = tok.eos_ids();
     let base = smp.temp;
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
@@ -275,6 +548,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler) -> Result<()
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = NemoModel::new(g)?;
+    if std::env::var_os("STRATA_NEMO_WARM_EXPERTS").is_some() { m.warm_experts(); }
     let max_ctx = m.cfg.n_ctx;
     let ids = tok.encode_special(prompt, true)?;
     ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
@@ -293,6 +567,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampl
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = NemoModel::new(g)?;
+    if std::env::var_os("STRATA_NEMO_WARM_EXPERTS").is_some() { m.warm_experts(); }
     let max_ctx = m.cfg.n_ctx;
     let mut rng = smp.rng;
     let stdin = std::io::stdin();
@@ -368,11 +643,24 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
 /// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images are refused. The recurrent state and the
 /// K/V cannot be cut back, so the cache is reused only when the new prompt starts with every token fed so far, else
 /// the model starts over.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool) -> Result<crate::serve::Own<'a>> {
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, mmproj: Option<std::path::PathBuf>, mtp: Option<std::path::PathBuf>) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
     let mut m = NemoModel::new(g)?;
+    if let Some(p) = &mmproj {
+        let vp = crate::vision::VisionProjector::open(p)?;
+        crate::vision::mmproj::validate_projection(vp.cfg(), m.cfg.n_embd)?;
+        m.set_vision(Some(vp));
+    }
+    if let Some(p) = mtp.as_ref().filter(|_| std::env::var_os("STRATA_NEMO_NOMTP").is_none()
+        && std::env::var_os("STRATA_NEMO_NOSPEC").is_none()) {
+        crate::say!("NemoChonk MTP loading {}", p.display());
+        // The draft head lives for the whole server: its GGUF is leaked for the model's lifetime.
+        let g_mtp: &'static Gguf = Box::leak(Box::new(Gguf::open(p)?));
+        m.load_mtp(g_mtp)?;
+    }
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
+    if std::env::var_os("STRATA_NEMO_WARM_EXPERTS").is_some() { m.warm_experts(); }
     let max_ctx = m.cfg.n_ctx;
     // numbers the call ids of a request, so they differ across the turns of a conversation
     let mut seq = 0u64;
@@ -382,10 +670,50 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
         steer.think_open = continues_thinking(&q.messages);
         seq += 1;
-        let ids = tok.encode(&text).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
+        let mut ids = tok.encode(&text).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
+        let all_images: Vec<String> = q.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
+        // [IMG] ids encode layout, not pixel content. Never reuse an image
+        // prefix by token equality, or apply old image rows to a text prompt.
+        let mut embeds = std::collections::BTreeMap::new();
+        if !all_images.is_empty() {
+            // Pixtral layout (mistral_common / ncx): per merged grid row, grid_w x [IMG] then [IMG_BREAK];
+            // the last row's break is [IMG_END]. The [IMG] positions take the encoder rows as embeddings.
+            const IMG: u32 = 10;
+            const IMG_BREAK: u32 = 12;
+            const IMG_END: u32 = 13;
+            let mut at = 0usize;
+            for src in &all_images {
+                let pos = ids[at..].iter().position(|&t| t == IMG).map(|i| at + i)
+                    .context("image placeholder [IMG] not found in the rendered prompt")?;
+                let seg_len = {
+                    let vp = m.vision().context("images need a vision projector (--mmproj)")?;
+                    let bytes = crate::vision::image::load_bytes(src)?;
+                    let (iw, ih) = crate::vision::image::dimensions_from_bytes(&bytes)?;
+                    let (gw, gh) = vp.count_tokens(iw, ih)?;
+                    let img = crate::vision::image::decode_bytes(&bytes)?;
+                    let pre = vp.preprocess(&img)?;
+                    let rows = vp.encode(&pre)?;
+                    ensure!(rows.len() == gw * gh, "vision encoder returned {} rows, expected {gw}x{gh}", rows.len());
+                    let mut seg: Vec<u32> = Vec::with_capacity(gh * (gw + 1));
+                    for r in 0..gh {
+                        for k in 0..gw { embeds.insert(pos + seg.len(), rows[r * gw + k].clone()); seg.push(IMG); }
+                        seg.push(if r + 1 < gh { IMG_BREAK } else { IMG_END });
+                    }
+                    ids.splice(pos..pos + 1, seg.iter().copied());
+                    seg.len()
+                };
+                at = pos + seg_len;
+            }
+        }
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
+        let keep = if embeds.is_empty() && !m.has_image_embeds() && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+            m.toks.len()
+        } else {
+            m.reset();
+            0
+        };
+        m.set_image_embeds(embeds);
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
         let prefill_s = t.elapsed().as_secs_f64();
@@ -410,6 +738,9 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
             }
         });
+        if std::env::var_os("STRATA_NEMO_TOKEN_TRACE").is_some() && seq <= 6 {
+            eprintln!("TOKEN_IDS {stopped} {out:?}");
+        }
         let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
         // calls that do not parse (or were not asked for) stay in the answer as the model wrote them
         let mut tail = String::new();
@@ -474,7 +805,7 @@ mod tests {
         assert!(render(&[m("user", "a"), m("system", "b")], &[], "low").is_err());
         let mut img = m("user", "a");
         img.images.push("x".into());
-        assert!(render(&[img], &[], "low").is_err());
+        assert!(render(&[img], &[], "low").is_ok());
     }
 
     #[test]

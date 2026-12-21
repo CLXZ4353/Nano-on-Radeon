@@ -52,6 +52,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_s2_16", include_bytes!("spv/gemmi_s2_16.spv")),
     ("gemv_f", include_bytes!("spv/gemv_f.spv")),
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
+    ("nemo_relu_h", include_bytes!("spv/nemo_relu_h.spv")),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
@@ -78,6 +79,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("moe_combine", include_bytes!("spv/moe_combine.spv")),
     ("moe_down_combine", include_bytes!("spv/moe_down_combine.spv")),
     ("moe_combine_seq", include_bytes!("spv/moe_combine_seq.spv")),
+    ("nemo_tq2", include_bytes!("spv/nemo_tq2.spv")),
     ("moe_gemv_f", include_bytes!("spv/moe_gemv_f.spv")),
     ("moe_gemv_q", include_bytes!("spv/moe_gemv_q.spv")),
     ("moe_route", include_bytes!("spv/moe_route.spv")),
@@ -99,6 +101,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("swiglu", include_bytes!("spv/swiglu.spv")),
     ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
     ("relu_sqr", include_bytes!("spv/relu_sqr.spv")),
+    ("nemo_gdp_fixed", include_bytes!("spv/nemo_gdp_fixed.spv")),
     ("nemo_gdp", include_bytes!("spv/nemo_gdp.spv")),
     ("nemo_conv_chunk", include_bytes!("spv/nemo_conv_chunk.spv")),
     ("nemo_gdp_scan", include_bytes!("spv/nemo_gdp_scan.spv")),
@@ -106,10 +109,19 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_read", include_bytes!("spv/nemo_read.spv")),
     ("nemo_write", include_bytes!("spv/nemo_write.spv")),
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
+    ("nemo_kv_half", include_bytes!("spv/nemo_kv_half.spv")),
+    ("nemo_ln", include_bytes!("spv/nemo_ln.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
+    ("nemo_attn_half", include_bytes!("spv/nemo_attn_half.spv")),
     ("nemo_scores", include_bytes!("spv/nemo_scores.spv")),
+    ("nemo_scores_half", include_bytes!("spv/nemo_scores_half.spv")),
+    ("nemo_radix", include_bytes!("spv/nemo_radix.spv")),
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
     ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
+    ("nemo_finish", include_bytes!("spv/nemo_finish.spv")),
+    ("nemo_split", include_bytes!("spv/nemo_split.spv")),
+    ("nemo_reduce", include_bytes!("spv/nemo_reduce.spv")),
+    ("nemo_attend_half", include_bytes!("spv/nemo_attend_half.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
@@ -170,6 +182,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
     add("ksigns_iq2xs", "Tab32", le32(&KSIGNS_IQ2XS.map(u32::from)));
     add("kvalues_iq4nl", "TabI", KVALUES_IQ4NL.iter().flat_map(|&x| i32::from(x).to_le_bytes()).collect());
     add("tq_lut", "TabF", crate::quant::TQ_LUT.iter().flatten().flat_map(|x| x.to_le_bytes()).collect());
+    add("tq_pairs", "Tab32", crate::quant::tq_lut::TQ_LUT_F16.iter().flat_map(|x| x.to_le_bytes()).collect());
     (b, g)
 }
 
@@ -1668,6 +1681,10 @@ impl Backend for Vk {
     fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
 
     /// Device memory mapped through the BAR (`BAR`, or `BAR_AMD`).
+    fn read_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+        let (b, p) = self.buf(4 * words.max(1), HOST)?;
+        Ok((b, p.cast()))
+    }
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
         let (b, p) = self.buf(4 * words.max(1), if self.0.amd_coherent { BAR_AMD } else { BAR })?;
         Ok((b, p.cast()))
@@ -1831,6 +1848,14 @@ impl Backend for Vk {
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
+    fn relu_hadamard(&self, x: u64, signs: u64, n: usize, block: usize, rows: usize, lim: f32) -> anyhow::Result<()> {
+        if std::env::var_os("STRATA_NEMO_LEGACY_IO").is_some() || !(2..=4096).contains(&block) {
+            self.relu_sqr(x, n * rows, lim)?;
+            return self.hadamard(x, 0, signs, 0, x, n, block, rows);
+        }
+        self.run("nemo_relu_h", &[self.0.llama, block as u32, block.min(128) as u32], [n / block, rows, 1],
+            &[&x, &0u64, &signs, &0u64, &x, &(n as u32), &(1.0 / (block as f32).sqrt()), &lim])
+    }
     fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("relu_sqr", &[], [n.div_ceil(256), 1, 1], &[&x, &(n as u32), &lim]) }
     fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
@@ -1842,17 +1867,62 @@ impl Backend for Vk {
         anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
         self.run("nemo_kv", &[], [1, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &(pos as u32), &(hd as u32), &(id as u32), &eps])
     }
+    /// Packed binary16 K, V and index keys. Projections and outputs remain f32.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_kv_half(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
+        self.run("nemo_kv_half", &[], [1, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &(pos as u32), &(hd as u32), &(id as u32), &eps])
+    }
+    fn nemo_ln(&self, x: u64, w: u64, b: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
+        self.run("nemo_ln", &[], [1, 1, 1], &[&x, &w, &b, &o, &(n as u32), &eps])
+    }
     fn nemo_attn(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
         self.run("nemo_attn", &[], [nh, 1, 1], &[&q, &kc, &vc, &o, &(n as u32), &(hd as u32), &scale])
+    }
+    /// Packed binary16 K, V and index keys. Projections and outputs remain f32.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attn_half(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
+        self.run("nemo_attn_half", &[], [nh, 1, 1], &[&q, &kc, &vc, &o, &(n as u32), &(hd as u32), &scale])
     }
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
         self.run("nemo_scores", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
         self.run("nemo_select", &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
     }
+    /// Packed binary16 K, V and index keys. Projections and outputs remain f32.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_select_half(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        self.run("nemo_scores_half", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
+        if nt == 1 && (32768..=262144).contains(&nk) {
+            for pass in 0..11u32 {
+                let groups = if pass % 2 == 0 { 256 } else { 1 };
+                self.run("nemo_radix", &[], [groups, 1, 1], &[&scratch, &ids, &(nk as u32), &pass])?;
+            }
+            return Ok(());
+        }
+        self.run("nemo_select", &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
+    }
+
+    fn nemo_finish(&self, rows: u64, order: u64, weights: u64, norm: u64, out: u64, gpu: usize, eps: f32) -> anyhow::Result<()> {
+        self.run("nemo_finish", &[], [1, 1, 1], &[&rows, &order, &weights, &norm, &out, &(gpu as u32), &eps])
+    }
+
+    fn nemo_split(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, tmp: u64, n: usize, nh: usize) -> anyhow::Result<()> {
+        anyhow::ensure!((32..=2048).contains(&n), "invalid split key count {n}");
+        let n = n as u32;
+        let args: &[&dyn Arg] = &[&q, &k, &v, &ids, &out, &tmp, &n];
+        self.run("nemo_split", &[], [nh, 32, 1], args)?;
+        self.run("nemo_reduce", &[], [nh, 1, 1], args)
+    }
 
     fn nemo_attend(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
         self.run("nemo_attend", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale])
+    }
+    /// Packed binary16 K, V and index keys. Projections and outputs remain f32.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attend_half(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        self.run("nemo_attend_half", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale])
     }
 
     fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
@@ -1862,7 +1932,11 @@ impl Backend for Vk {
     fn nemo_gdp(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
                 h: usize, dk: usize, dv: usize, r: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk <= 128 && dv <= 64 && r <= 3, "nemo_gdp: shape {dk} x {dv} x {r} is over the kernel's limits");
-        self.run("nemo_gdp", &[], [h, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &norm, &s, &o,
+        let kernel = if (dk, dv, r) == (128, 64, 3) && crate::nemochonk::forward::fast()
+            && std::env::var_os("STRATA_NEMO_LEGACY_IO").is_none() {
+            "nemo_gdp_fixed"
+        } else { "nemo_gdp" };
+        self.run(kernel, &[], [h, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &norm, &s, &o,
                  &(h as u32), &(dk as u32), &(dv as u32), &(r as u32), &scale, &eps, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])
     }
     fn nemo_conv_chunk(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
@@ -2217,7 +2291,11 @@ impl Vk {
         let (w2, y2) = pair.unwrap_or((0, 0));
         if ty.float_x() {
             let z = if pair.is_some() { 2 } else { 1 };
-            return self.run("moe_gemv_f", &ws, [rows, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
+            let kernel = if ty == GgmlType::TQ2T && crate::nemochonk::forward::fast()
+                && std::env::var_os("STRATA_NEMO_LEGACY_IO").is_none() {
+                "nemo_tq2"
+            } else { "moe_gemv_f" };
+            return self.run(kernel, &ws, [rows.div_ceil(8), k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
                 &(x_stride as u32), &(rows as u32), &nc, &(xg as u32)]);
         }
         let xq = if xq != 0 { xq } else {

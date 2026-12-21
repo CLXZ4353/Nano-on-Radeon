@@ -5,7 +5,7 @@
 //! projector's merge factor and normalizes with the mmproj's mean/std.
 
 use crate::ops;
-use crate::vision::image::{PreprocessedImage, Rgb, muse_glimmer_target_size, resize_bilinear, resize_bilinear_antialias_f32, resize_bilinear_f32, resize_lanczos, smart_resize};
+use crate::vision::image::{PreprocessedImage, Rgb, muse_glimmer_target_size, resize_bicubic, resize_bilinear, resize_bilinear_antialias_f32, resize_bilinear_f32, resize_lanczos, smart_resize};
 use crate::vision::mmproj::{ClipConfig, ClipModel, FfnKind, ProjectorKind};
 use crate::backend::{Backend, GpuTensor};
 use crate::quant::GgmlType;
@@ -43,6 +43,11 @@ impl VisionProjector {
             let (tw, th) = muse_glimmer_target_size(img.width() as usize, img.height() as usize, patch_hw, max_tokens.max(1));
             let resized = resize_lanczos(img, tw, th)?;
             return PreprocessedImage::from_u8(tw, th, resized.as_raw(), c.image_mean, c.image_std);
+        }
+        if c.kind == ProjectorKind::Pixtral {
+            let (w, h) = pixtral_size(img.width() as usize, img.height() as usize, c.image_size, c.merge_align());
+            let resized = resize_bicubic(img, w, h);
+            return PreprocessedImage::from_u8(w, h, resized.as_raw(), c.image_mean, c.image_std);
         }
         if c.kind == ProjectorKind::Inkling2V {
             let align = c.merge_align().max(1);
@@ -97,6 +102,12 @@ impl VisionProjector {
             anyhow::ensure!(nx > 0 && ny > 0, "image {width}x{height} resized to {tw}x{th}, too small for patch {align}");
             return Ok((nx, ny));
         }
+        if c.kind == ProjectorKind::Pixtral {
+            let (w, h) = pixtral_size(width, height, c.image_size, align);
+            let (nx, ny) = (w / align, h / align);
+            anyhow::ensure!(nx > 0 && ny > 0, "image resized to {w}x{h}, too small for patch {align}");
+            return Ok((nx, ny));
+        }
         let (w, h) = if c.kind == ProjectorKind::Inkling2V {
             let aw = width.max(1).div_ceil(align) * align;
             let ah = height.max(1).div_ceil(align) * align;
@@ -144,6 +155,7 @@ impl VisionProjector {
             ProjectorKind::DeepSeek41V => deepseek::encode(self, img),
             ProjectorKind::MuseGlimmer => encode_muse_glimmer(self, img),
             ProjectorKind::Glm4V => bail!("GLM-4V projectors are not implemented yet"),
+            ProjectorKind::Pixtral => encode_pixtral(self, img),
         }
     }
 
@@ -214,6 +226,138 @@ pub fn qwen3vl_patch_embed(p: &VisionProjector, f0: &PreprocessedImage, f1: Opti
 
 /// Qwen3-VL: two summed patch convs, resized learned position embedding, 2x2 patch reorder before the ViT,
 /// then the `mm.0`/`mm.2` merger.
+/// mistral_common ImageEncoder size rule: shrink so the longer side fits `max_side`, then round each
+/// side up to a multiple of the merge align (patch*merge, 28 for Pixtral).
+fn pixtral_size(w: usize, h: usize, max_side: usize, align: usize) -> (usize, usize) {
+    let ratio = (h as f64 / max_side.max(1) as f64).max(w as f64 / max_side.max(1) as f64);
+    let (mut ww, mut hh) = (w as f64, h as f64);
+    if ratio > 1.0 { ww = (ww / ratio).round(); hh = (hh / ratio).round(); }
+    let up = |v: f64| (((v as usize).saturating_sub(1)) / align * align + align).max(align);
+    (up(ww), up(hh))
+}
+
+/// Pixtral (`pixtral` projector): patch conv 14x14/14 -> pre_ln RMSNorm -> 30 pre-norm blocks
+/// (2D RoPE attention, SwiGLU) -> input RMSNorm -> 2x2 patch merger -> GELU(erf) adapter.
+/// Mirrors llama.cpp's `mtmd_graph_pixtral` on the CPU in fp32.
+fn encode_pixtral(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
+    let model = &p.model;
+    let c = p.cfg();
+    let (ps, d, hd, m, out) = (c.patch_size, c.n_embd, c.d_head, c.n_merge, c.projection_dim);
+    anyhow::ensure!(ps > 0 && m > 0 && hd > 0 && hd % 4 == 0 && out > 0, "invalid pixtral dimensions");
+    let (w, h) = (img.width / ps, img.height / ps);
+    let n = w * h;
+    anyhow::ensure!(n > 0 && w * ps == img.width && h * ps == img.height && img.rgb.len() == n * ps * ps * 3, "invalid pixtral patch grid");
+    let linear = |name: &str, cols: usize, x: &[f32], count: usize, width: usize| -> anyhow::Result<Vec<f32>> {
+        let weight = model.tensor_as(&format!("{name}.weight"), Some(cols))?;
+        anyhow::ensure!(weight.rows == width, "{name} has wrong dimensions");
+        let mut y = vec![0.; count * width];
+        matmul(&weight, x, count, &mut y);
+        let bname = format!("{name}.bias");
+        if model.has(&bname) {
+            let b = model.tensor(&bname)?;
+            anyhow::ensure!(b.cols == width && b.rows == 1, "{name} bias has wrong dimensions");
+            add_bias_rows(&mut y, &b, width);
+        }
+        Ok(y)
+    };
+    let norm = |name: &str, x: &[f32]| -> anyhow::Result<Vec<f32>> {
+        let weight = model.to_f32(name)?;
+        anyhow::ensure!(weight.len() == d, "{name} has wrong width");
+        Ok(rms_norm_all(x, d, &weight, c.eps))
+    };
+    let mut patches = vec![0.; img.rgb.len()];
+    let hwc = std::env::var_os("STRATA_PIXTRAL_PATCHFMT").is_some_and(|v| v == "hwc");
+    for (i, rgb) in img.rgb.chunks_exact(3).enumerate() {
+        let (x, y) = (i % img.width, i / img.width);
+        let cell = (y / ps * w + x / ps) * 3 * ps * ps;
+        if hwc {
+            let at = cell + (y % ps) * ps * 3 + (x % ps) * 3;
+            patches[at..at + 3].copy_from_slice(rgb);
+        } else {
+            let at = cell + y % ps * ps + x % ps;
+            for ch in 0..3 { patches[at + ch * ps * ps] = rgb[ch]; }
+        }
+    }
+    let mut x = linear("v.patch_embd", ps * ps * 3, &patches, n, d)?;
+    if dbg() { let s: f32 = x.iter().map(|v| v.abs()).sum::<f32>() / x.len() as f32; eprintln!("pixtral patch_embd: meanabs {s:.4} first8 {:?}", &x[..8.min(x.len())]); }
+    x = norm("v.pre_ln.weight", &x)?;
+    if dbg() { let s: f32 = x.iter().map(|v| v.abs()).sum::<f32>() / x.len() as f32; eprintln!("pixtral pre_ln: meanabs {s:.4} first8 {:?}", &x[..8.min(x.len())]); }
+    // 2D RoPE conventions (env STRATA_PIXTRAL_ROPE=hf|llama|deepseek, default hf = HF Mistral3 axial):
+    // hf: rotate_half pairs (i, i+half) with freq_hw ladder [h: base^(-j/32), w: base^(-(2j+1)/64)];
+    // llama: adjacent pairs within each half, h freqs base^(-2j/64), w freqs base^(-(2j+1)/64);
+    // deepseek: rotate_half pairs with base^(-j/32) on both axes.
+    let half = hd / 2;
+    let rope_mode = std::env::var("STRATA_PIXTRAL_ROPE").unwrap_or_else(|_| "llama".to_string());
+    let pairs: Vec<(usize, usize)> = match rope_mode.as_str() {
+        "llama" => (0..half).map(|j| if j < half / 2 { (2 * j, 2 * j + 1) } else { let j = j - half / 2; (half + 2 * j, half + 2 * j + 1) }).collect(),
+        _ => (0..half).map(|j| (j, j + half)).collect(),
+    };
+    let angles: Vec<(f32, f32)> = (0..n * half).map(|i| {
+        let (pos, slot) = (i / half, i % half);
+        let (axis, exp) = match rope_mode.as_str() {
+            "llama" => if slot < half / 2 { (pos / w, -2.0 * (slot as f32) / half as f32) } else { (pos % w, -(2.0 * ((slot - half / 2) as f32) + 1.0) / half as f32) },
+            "deepseek" => if slot < half / 2 { (pos / w, -(slot as f32) / (half / 2) as f32) } else { (pos % w, -((slot - half / 2) as f32) / (half / 2) as f32) },
+            _ => if slot < half / 2 { (pos / w, -(slot as f32) / (half / 2) as f32) } else { (pos % w, -(2.0 * ((slot - half / 2) as f32) + 1.0) / half as f32) },
+        };
+        (axis as f32 * c.rope_theta.powf(exp)).sin_cos()
+    }).collect();
+    for il in 0..c.n_layer {
+        let b = format!("v.blk.{il}");
+        let xn = norm(&format!("{b}.ln1.weight"), &x)?;
+        let mut q = linear(&format!("{b}.attn_q"), d, &xn, n, d)?;
+        let mut k = linear(&format!("{b}.attn_k"), d, &xn, n, d)?;
+        let v = linear(&format!("{b}.attn_v"), d, &xn, n, d)?;
+        let rotate = |dst: &mut [f32]| {
+            for i in 0..n {
+                for head in dst[i * d..(i + 1) * d].chunks_exact_mut(hd) {
+                    for (j, &(ia, ib)) in pairs.iter().enumerate() {
+                        let (s, co) = angles[i * half + j];
+                        let (a, bb) = (head[ia], head[ib]);
+                        head[ia] = a * co - bb * s;
+                        head[ib] = bb * co + a * s;
+                    }
+                }
+            }
+        };
+        rotate(&mut q);
+        rotate(&mut k);
+        let att = attention(&q, &k, &v, n, c.n_head, hd, 1. / (hd as f32).sqrt());
+        let delta = linear(&format!("{b}.attn_out"), d, &att, n, d)?;
+        for (a, bb) in x.iter_mut().zip(delta) { *a += bb; }
+        let xn = norm(&format!("{b}.ln2.weight"), &x)?;
+        let mut gate = linear(&format!("{b}.ffn_gate"), d, &xn, n, c.n_ff)?;
+        let up = linear(&format!("{b}.ffn_up"), d, &xn, n, c.n_ff)?;
+        gate.par_iter_mut().zip(up).for_each(|(g, u)| *g = ops::silu(*g) * u);
+        let delta = linear(&format!("{b}.ffn_down"), c.n_ff, &gate, n, d)?;
+        for (a, bb) in x.iter_mut().zip(delta) { *a += bb; }
+    }
+    if dbg() { let s: f32 = x.iter().map(|v| v.abs()).sum::<f32>() / x.len() as f32; eprintln!("pixtral blocks out: meanabs {s:.4} first8 {:?}", &x[..8.min(x.len())]); }
+    let xn = norm("mm.input_norm.weight", &x)?;
+    let (nx, ny) = (w / m, h / m);
+    anyhow::ensure!(nx * m == w && ny * m == h, "pixtral patch grid {w}x{h} is not a multiple of the merge {m}");
+    let mut merged = vec![0.; nx * ny * d * m * m];
+    let channel_major = !std::env::var_os("STRATA_PIXTRAL_MERGE").is_some_and(|v| v == "patch");
+    for gy in 0..ny { for gx in 0..nx {
+        let cell = (gy * nx + gx) * d * m * m;
+        for dy in 0..m { for dx in 0..m {
+            let s = ((gy * m + dy) * w + (gx * m + dx)) * d;
+            if channel_major {
+                // HF unfold layout: channel-major within the cell (c*4 + dy*2 + dx).
+                for c in 0..d { merged[cell + c * m * m + dy * m + dx] = xn[s + c]; }
+            } else {
+                let o = cell + (dy * m + dx) * d;
+                merged[o..o + d].copy_from_slice(&xn[s..s + d]);
+            }
+        } }
+    } }
+    let hidden = linear("mm.patch_merger", d * m * m, &merged, nx * ny, d)?;
+    let mut h1 = linear("mm.1", d, &hidden, nx * ny, out)?;
+    h1.par_iter_mut().for_each(|v| *v = activate(FfnKind::GeluErf, *v));
+    let outv = linear("mm.2", out, &h1, nx * ny, out)?;
+    if dbg() { let s: f32 = outv.iter().map(|v| v.abs()).sum::<f32>() / outv.len() as f32; eprintln!("pixtral final: meanabs {s:.4} first8 {:?}", &outv[..8.min(outv.len())]); }
+    rows(outv, nx * ny, out)
+}
+
 fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage, img1: Option<&PreprocessedImage>) -> anyhow::Result<Vec<Vec<f32>>> {
     let c = &p.model.cfg;
     anyhow::ensure!(c.n_merge > 0, "clip: spatial_merge_size is 0");

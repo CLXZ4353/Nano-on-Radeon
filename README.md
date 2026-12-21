@@ -12,6 +12,96 @@ types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
 
 Version 1.8.6.
 
+## Mistral Nano on the Radeon RX 7800 XT
+
+This Linux profile runs **NemoChonk-Nano-95B-A7B-Gyro-M-Fast** with one
+262,144-token slot. In two full-window runs the final 512 tokens decoded at
+**53.20 and 46.22 tokens/s**. Both started with 261,632 uncached prompt
+tokens. These are averages on the setup below. The lower result followed a
+server restart. Disk pressure, expert reuse and prompt content affect speed.
+
+### Hardware and launch
+
+- Radeon RX 7800 XT, 16 GiB VRAM, Vulkan RADV NAVI32 (Mesa 26.3.2)
+- Ryzen 7 7800X3D, 30 GiB usable RAM, Kingston SA400S37480G SATA SSD
+- Arch Linux, kernel 7.3.9-zen1-1-zen, Rust 1.100.1, release build
+- 12.4 GB GPU weight budget, file-backed GGUF, one request at a time
+- FP16 Pixtral projector loaded during measurement, text prompts, no draft model
+
+Build in the checkout root. Set `NEMO_DIR` to a directory containing
+`NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf` and, for image input,
+`mmproj-Nano-95B-A7B-F16.gguf`. Weights are supplied separately.
+
+```bash
+cargo build --release --bin rustingstrata
+export NEMO_DIR="$HOME/qwen4-strata/models-mistral-gyro"
+export NEMO_ADDR=127.0.0.1:1234
+tools/nemo-7800xt.sh
+```
+
+Check `curl http://127.0.0.1:1234/health` from another terminal. Look for
+`status=ok` and `max_context=262144`. Send OpenAI-compatible requests to
+`/v1/chat/completions`. The foreground launcher defaults to port 1235 if
+`NEMO_ADDR` is unset. Set `NEMO_VISION=0` to skip the projector. The optional
+desktop helpers in `tools/mistral5/` assume a checkout at
+`$HOME/rustingstrata-fix`, the model directory above and port 1234.
+
+### Where the time went
+
+1. **Sparse attention.** The packed FP16 key, value and index buffers occupy
+   2.5 GiB at 262,144 positions (8 layers × 640 values × 2 bytes × 262,144).
+   Prefill and decode reuse the device buffers. Parallel radix selection
+   reduced the isolated 262,144-key lookup from 1.403 to 0.349 ms per layer.
+   For single-token attention, 32 workgroups per head each compute a partial
+   softmax. A second dispatch merges the maxima, sums and weighted values
+   with a common normalization. Selection still uses up to 2,048 keys.
+2. **Mixture of experts.** The router writes scores and latent activations
+   to coherent host-visible memory. A Vulkan timeline signal lets the CPU
+   wait for that dispatch while the GPU processes the mixer and shared
+   expert. CPU workers handle weights outside VRAM. A shader gathers the
+   ten routed outputs, applies their weights and RMS normalization, and
+   leaves the final projection on the GPU.
+3. **Memory pressure.** The host keeps already FP16-rounded cache values
+   in 16 bits instead of expanded FP32, saving 2.5 GiB at full context.
+   For prompts of at least 65,536 tokens, a worker touches mapped expert
+   pages during the last roughly 16,384 prefill tokens. The pass covers
+   22,848 MiB on this model, including experts currently in VRAM. Those
+   experts can be evicted during decode and immediately needed on the CPU.
+   The OS remains free to reclaim the pages.
+
+### Full-window measurements
+
+The prompt repeated a single padding token and requested a long count,
+with greedy sampling and low reasoning effort. The API reports decode
+separately from prompt processing. Each row is a separate run. File cache
+state varied, so the differences are observations rather than isolated
+kernel speedups.
+
+| Configuration | Prefill seconds | API decode tokens/s |
+| --- | ---: | ---: |
+| Packed Vulkan cache and radix selection, earlier baseline | 810.02 | 23.35 |
+| Split attention and mixed expert finalization | 775.44 | 30.07 |
+| Above plus warming only nonresident experts | 798.12 | 36.49 |
+| Split and mixed path with FP16 host cache alone | 786.13 | 37.46 |
+| Async routing, FP16 host cache and all-expert warming | 769.30 | 53.20 |
+| Same settings after restart | 785.67 | 46.22 |
+
+An intermediate async build that warmed only nonresident experts reached
+53.10 tokens/s once but fell to 18.76 on repetition. This motivated the
+all-expert pass. Including server finalization, the final two full-window
+runs measured 52.2 and 45.5 tokens/s. Setting `NEMO_LONG_OPT=0` skips the
+launcher defaults for `STRATA_NEMO_ASYNC_ROUTE`, `STRATA_NEMO_HOST_HALF`
+and `STRATA_NEMO_REWARM`. It leaves the split and mixed kernels enabled.
+
+A separate 261,632-token retrieval prompt placed three codes at the start,
+middle and end. The model returned all three in order (55 generated tokens,
+53.44 tokens/s). Eight short text answers and three vision/text checks
+matched the reference answers. The counting run exhausted its generation
+budget in reasoning, so it only measures throughput. The profile keeps the
+original model weights and cache precision. Floating-point reduction order
+can change individual generations. These checks do not establish equivalent
+quality on every task.
+
 ## Numbers
 
 Qwen3.6-35B-A3B on an RTX 3060 12 GB (Ryzen 5 7600X, 32 GB RAM), CUDA, greedy, against llama.cpp tuned for the same

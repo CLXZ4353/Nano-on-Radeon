@@ -2,14 +2,18 @@
 // Expert GEMV for float types (CUDA moe_gemv_f32 / _bf16): workgroup x = row, y = slot k, z = matrix (z = 1: weights
 // + w2, output + y2 bytes). Slot k multiplies expert ids[k] (skipped when negative) by x + (k / xg) * xs, into
 // y + k * rows. Lane l covers elements [8l, 8l + 8) of every super-block.
-layout(local_size_x = 32) in;
+layout(local_size_x = 256) in;
 #include "common.glsl"
 #include "deq.glsl"
 
 layout(push_constant) uniform P { U8 w; I32 ids; F32 x; F32 y; uint64_t stride; uint64_t w2; uint64_t y2; uint xs; uint rows; uint cols; uint xg; } p;
 
 void main() {
-    uint k = gl_WorkGroupID.y, row = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
+    uint warp = gl_LocalInvocationID.x >> 5;
+    uint lane = gl_LocalInvocationID.x & 31;
+    uint row = gl_WorkGroupID.x * 8 + warp;
+    uint k = gl_WorkGroupID.y;
+    if (row >= p.rows) return;
     int e = p.ids.v[k];
     if (e < 0) return;
     U8 w = U8(uint64_t(p.w) + uint64_t(e) * p.stride + gl_WorkGroupID.z * p.w2);
@@ -18,7 +22,24 @@ void main() {
     float acc = 0.0, v[8];
     for (uint s = 0; s < (p.cols + 255) >> 8; s++) {
         if (s * 256 + lane * 8 >= p.cols) break;  // partial last super-block
+#ifdef NEMO_TQ2
+        // Each codebook point consists of two original binary16 values.
+        // Unpack to float before the scale and dot, as in deq8.
+        uint bb = row * rowb(p.cols) + s * 68 + (lane >> 4) * 34;
+        float d = ldh(w, bb);
+        uint t = (lane & 15) * 2;
+        uint pair = ld16(w, bb + 2 + t);
+        uint prev = u8_(w, bb + 2 + ((t + 31) & 31));
+        [[unroll]] for (uint j = 0; j < 2; j++) {
+            uint state = j == 0 ? (prev << 8) | (pair & 255) : ((pair & 255) << 8) | (pair >> 8);
+            uint h = (state & 32767u) * 0x9E3779B1u;
+            vec2 a = unpackHalf2x16(tq_pairs[h >> 21]) * d;
+            vec2 b = unpackHalf2x16(tq_pairs[(h >> 10) & 2047]) * d;
+            v[j*4] = a.x; v[j*4+1] = a.y; v[j*4+2] = b.x; v[j*4+3] = b.y;
+        }
+#else
         deq8(w, row * rowb(p.cols) + s * SBB, lane, v);
+#endif
         uint o = xo + s * 256 + lane * 8;
         acc += v[0] * p.x.v[o] + v[1] * p.x.v[o + 1] + v[2] * p.x.v[o + 2] + v[3] * p.x.v[o + 3]
              + v[4] * p.x.v[o + 4] + v[5] * p.x.v[o + 5] + v[6] * p.x.v[o + 6] + v[7] * p.x.v[o + 7];

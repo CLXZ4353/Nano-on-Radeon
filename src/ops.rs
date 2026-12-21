@@ -267,6 +267,14 @@ impl Sampler {
         Ok(i)
     }
 
+    /// Candidate distribution after penalties, without sampling or noting: temp<=0 gives the argmax as a one-hot.
+    /// Same transforms as `pick_mut` (which samples from these candidates), for speculative verification.
+    pub fn probs_mut(&mut self, logits: &mut [f32]) -> Vec<(usize, f32)> {
+        self.apply_penalties_mut(logits);
+        if self.temp <= 0.0 { let i = argmax(logits); return vec![(i, 1.0)]; }
+        self.cands(logits)
+    }
+
     /// True when GPU top-`k_gpu` logits are mathematically guaranteed to be bit-exact (modulo dynamic DRY count check).
     pub fn can_use_topk(&self, k_gpu: usize) -> bool {
         self.temp > 0.0

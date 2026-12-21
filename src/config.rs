@@ -104,7 +104,7 @@ impl std::fmt::Debug for Hadamard {
 }
 
 impl Hadamard {
-    fn from_gguf(g: &Gguf) -> anyhow::Result<Option<Hadamard>> {
+    pub(crate) fn from_gguf(g: &Gguf) -> anyhow::Result<Option<Hadamard>> {
         use crate::gguf::Value;
         let key = |k: &str| g.meta.get(&format!("prism.hadamard.{k}"));
         let Some(version) = key("version") else { return Ok(None) };

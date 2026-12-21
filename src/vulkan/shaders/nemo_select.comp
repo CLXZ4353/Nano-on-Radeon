@@ -4,6 +4,8 @@ layout(local_size_x = 256) in;
 // Find the 2048th greatest score by descending bytes. Count strict winners
 // and ties in contiguous ranges so the earliest positions win equal scores.
 layout(push_constant) uniform P { U32 scores; U32 ids; uint nt; uint nk; } p;
+// Spread hot radix bins across 8 independent counters at long contexts.
+shared uint bins[2048];
 shared uint hist[256], ties[256], threshold, rank;
 void main() {
     uint t = gl_WorkGroupID.x, i = gl_LocalInvocationID.x, n = p.nk - p.nt + t + 1;
@@ -15,12 +17,17 @@ void main() {
     barrier();
     uint mask = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[i] = 0;
+        uint shards = n >= 16384 ? 8 : 1;
+        for (uint j = i; j < 256 * shards; j += 256) bins[j] = 0;
         barrier();
         for (uint j = i; j < n; j += 256) {
             uint v = p.scores.v[t*p.nk+j];
-            if ((v & mask) == threshold) atomicAdd(hist[(v >> shift) & 255], 1u);
+            if ((v & mask) == threshold) atomicAdd(bins[((v >> shift) & 255) * shards + (i & (shards - 1))], 1u);
         }
+        barrier();
+        uint total = 0;
+        for (uint j = 0; j < shards; ++j) total += bins[i * shards + j];
+        hist[i] = total;
         barrier();
         if (i == 0) {
             uint r = rank;

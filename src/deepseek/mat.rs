@@ -33,6 +33,8 @@ pub(crate) mod dev {
         /// `sections`' scratch: grow-only, reused by every call (an allocation, memset and free a call cost ~0.3 ms
         /// a decode token).
         scr: Mutex<Buf>,
+        // Backing buffer and cursor for the fixed-size NemoChonk expert slots.
+        nemo_slab: Option<(Buf, usize)>,
         /// `swiglu_chunk`'s staging slots for streamed experts (3 x `SLOT`), allocated on first use.
         slots: Mutex<Buf>,
         /// Positions in `ts` whose `pin` was dropped: the pool re-pins the same expert over a long run, and without
@@ -430,7 +432,7 @@ pub(crate) mod dev {
 
     // Both backends address a matrix as base + uint64(id) * stride. The common
     // divisor lets separately allocated matrices share one launch even across 4 GiB.
-    fn expert_offsets(ptrs: &[u64]) -> Option<(u64, usize, Vec<i32>)> {
+    pub(crate) fn expert_offsets(ptrs: &[u64]) -> Option<(u64, usize, Vec<i32>)> {
         let base = *ptrs.iter().min()?;
         let gcd = |mut a: u64, mut b: u64| { while b != 0 { (a, b) = (b, a % b); } a };
         let stride = ptrs.iter().fold(0, |g, &p| gcd(g, p - base)).max(1);
@@ -563,7 +565,7 @@ pub(crate) mod dev {
         let mut d = Dev::default();
         d.parts.push(Part { be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
             stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
-            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default() });
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), nemo_slab: None, free_ts: Default::default() });
         let heap: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
         crate::weights::NO_FIT.set(true);
         let id = d.upload_heap(&heap, GgmlType::F32, 1024, 1024, 1.0);
@@ -615,7 +617,7 @@ pub(crate) mod dev {
                 }
                 let empty = || Buf::new(0, 0, ());
                 d.parts.push(Part { be, ts, x: empty(), y: empty(), stage: empty(), bytes: 384, budget: 384, room: 0,
-                    device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default() });
+                    device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), nemo_slab: None, free_ts: Default::default() });
             }
             (d, mem, fail)
         };
@@ -830,7 +832,7 @@ pub(crate) mod dev {
             // splits the layers between the cards).
             let room = std::env::var("STRATA_DS_ROOM_GB").ok().and_then(|v| v.parse::<f64>().ok())
                 .map_or(f.saturating_sub(budget + (768 << 20)), |g| (g * 1e9) as usize);
-            Some(Part { device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new() })
+            Some(Part { device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), nemo_slab: None, free_ts: FreeTs::new() })
         }).collect::<Option<Vec<_>>>()?;
         // The budget includes both plain weights and experts. At 95% the space outside it can be
         // smaller than a single layer, which would otherwise send every layer to the last GPU.
@@ -927,6 +929,34 @@ pub(crate) mod dev {
             while self.cur + 1 < self.parts.len() && self.parts[self.cur].bytes + len > self.parts[self.cur].room { self.cur += 1; }
             self.cur
         }
+        /// Group equal-sized TQ2_T expert matrices in one Vulkan allocation.
+        /// Slot IDs and accounting stay per matrix, including after a refill.
+        fn upload_expert(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
+            if ty != GgmlType::TQ2T || !matches!((rows, cols), (768, 4096) | (4096, 768))
+                || self.parts[d].be.name() != "vulkan" || !crate::nemochonk::forward::fast()
+                || std::env::var_os("STRATA_NEMO_LEGACY_IO").is_some()
+                || std::env::var_os("STRATA_NEMO_NO_SLAB").is_some() {
+                return self.upload_on(d, data, ty, rows, cols, scale);
+            }
+            let p = &mut self.parts[d];
+            let bytes = data.len();
+            if p.nemo_slab.as_ref().is_none_or(|(buf, at)| at + bytes > buf.len()) {
+                let count = ((p.budget - p.bytes) / bytes).min(128);
+                let Ok(slab) = p.be.alloc(count * bytes) else {
+                    return self.upload_on(d, data, ty, rows, cols, scale);
+                };
+                p.nemo_slab = Some((slab, 0));
+            }
+            let (slab, at) = p.nemo_slab.as_mut()?;
+            p.be.htod(data, slab, *at).ok()?;
+            let slice = Buf::new(slab.addr() + *at as u64, bytes, slab.clone());
+            *at += bytes;
+            p.ts.push(GpuTensor::new(ty, rows, cols, slice).with_scale(scale));
+            p.bytes += bytes;
+            if std::env::var("STRATA_NEMO_RAM").as_deref() != Ok("1") { crate::weights::cold(data); }
+            Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
+        }
+
         /// Uploads mapped file bytes to GPU `d`, then drops their host pages (`weights::cold`): a later read faults
         /// them back in from the file.
         pub fn upload_on(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
@@ -1059,7 +1089,7 @@ pub(crate) mod dev {
             let pick = pref.filter(|&d| room(&self.parts[d]).is_some())
                 .or_else(|| (0..self.parts.len()).filter_map(|d| room(&self.parts[d]).map(|r| (r, d))).max().map(|(_, d)| d));
             if !replay && let Some(d) = pick {
-                let i = self.upload_on(d, data, ty, rows, cols, scale)?;
+                let i = self.upload_expert(d, data, ty, rows, cols, scale)?;
                 self.parts[d].fills += 1;
                 self.ex.insert(k, self.exs.len());
                 self.exs.push((i, k, now, 1.0));
@@ -1597,7 +1627,7 @@ pub(crate) mod dev {
         /// weighted sum of the down rows of its slots `0..k` that these experts cover. Staged experts are copied up
         /// into one buffer for the call, so the caller bounds how many it passes. None when a matrix is on another GPU
         /// or the chunk does not fit the scratch buffers.
-        pub fn relu2_chunk(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
+        pub fn relu2_chunk(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32, rot: Option<(&[f32], usize)>) -> Option<Vec<f32>> {
             use crate::backend::GEMM_BM;
             let t0 = std::time::Instant::now();
             let d = self.part_of(ups.first()?)?;
@@ -1659,16 +1689,27 @@ pub(crate) mod dev {
             meta.extend_from_slice(bytes_of(&xrow));
             meta.extend_from_slice(bytes_of(&wts));
             meta.extend_from_slice(bytes_of(&inv));
+            // The synchronous readback keeps this scratch live through both projections.
+            // Append the Gyro signs to the same upload instead of allocating per layer.
+            let signs_at = meta.len().next_multiple_of(16);
+            if let Some((signs, _)) = rot {
+                meta.resize(signs_at, 0);
+                meta.extend_from_slice(bytes_of(signs));
+            }
+            if meta.len() > p.y.len() { return None; }
             p.be.htod(&meta, &p.y, 0).ok()?;
             let t1 = std::time::Instant::now();
             let [(ut, ur, uc), (dt, dr, dc)] = shape;
             if let Some((up, dn)) = vectors {
                 p.be.moe_gemv(ut, ur, uc, up.0, up.1, ia(0), n, xd.addr(), uc, n, ya(act), None, 0).ok()?;
-                p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
+                if let Some((_, blk)) = rot {
+                    p.be.relu_hadamard(ya(act), ia(signs_at / 4), nf, blk, np, lim).ok()?;
+                } else { p.be.relu_sqr(ya(act), np * nf, lim).ok()?; }
                 p.be.moe_gemv(dt, dr, dc, dn.0, dn.1, ia(n), n, ya(act), nf, 1, ya(down), None, 0).ok()?;
             } else {
                 p.be.gemm(ut, ur, uc, ia(0), n_tiles, xd.addr(), uc, nt, ia(ints), ya(act), nf, 0).ok()?;
                 p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
+                if let Some((_, blk)) = rot { p.be.hadamard(ya(act), 0, ia(signs_at / 4), 0, ya(act), nf, blk, np).ok()?; }
                 p.be.gemm(dt, dr, dc, ia(4 * n_tiles), n_tiles, ya(act), nf, np, 0, ya(down), nl, 0).ok()?;
             }
             p.be.moe_combine_seq(b.addr(), ya(down), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
@@ -1799,7 +1840,22 @@ pub(crate) mod dev {
             if offs[5] + h * dv > g.work.len() / 4 { return None; }
             let (qkv, mixed, al, be, gt, rd) = (at(0), at(1), at(2), at(3), at(4), at(5));
             let outs = [qkv, qkv + 4 * (h * dk) as u64, qkv + 4 * (h * dk * (1 + r)) as u64, al, be, gt];
-            for i in 0..6 { p.be.gemv(&ts[i], x, outs[i]).ok()?; }
+            // The device-stream path takes x from NemoDev.cur. Its reserved input
+            // region in work is free for one shared quantization, before qkv.
+            if p.be.name() == "vulkan" && crate::nemochonk::forward::fast()
+                && std::env::var_os("STRATA_NEMO_LEGACY_IO").is_none()
+                && x != g.work.addr() && n_in % 256 == 0 && ts[..6].iter().all(|t| t.cols == n_in) {
+                let xq = g.work.addr();
+                p.be.quant_xq(x, n_in, n_in, 1, xq).ok()?;
+                p.be.batch(&mut || {
+                    for (i, j) in [(0, 5), (1, 2), (3, 4)] {
+                        p.be.gemvq2(&ts[i], &ts[j], x, n_in, xq, outs[i], outs[j], 1)?;
+                    }
+                    Ok(())
+                }).ok()?;
+            } else {
+                for i in 0..6 { p.be.gemv(&ts[i], x, outs[i]).ok()?; }
+            }
             p.be.conv_silu(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, 4, 0, conv_eps).ok()?;
             p.be.nemo_gdp(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
             p.be.gemv(&ts[6], rd, y).ok()?;
@@ -1842,6 +1898,31 @@ pub(crate) mod dev {
             drop(owned);
             y
         }
+        /// Share decode caches. Tile queries so score storage stays below 64 MiB.
+        pub(crate) fn nemo_packed(&self, [ka, va, ia]: [u64; 3], q: &[f32], iq: &[f32], iw: &[f32],
+                                  nt: usize, n: usize) -> Option<Vec<f32>> {
+            let p = self.parts.first()?;
+            let be = &*p.be;
+            if nt == 0 || nt > n || n > 262144 { return None; }
+            let tile = nt.min(16 * 1024 * 1024 / n);
+            let (tmp, off) = sections(p, &[4*tile*4096, 4*tile*512, 4*tile*4, 4*(tile*n + 65538), 4*tile*2048, 4*tile*4096])?;
+            let addr = |i: usize| tmp.addr() + off[i] as u64;
+            let mut out = Vec::with_capacity(q.len());
+            for first in (0..nt).step_by(tile) {
+                let end = (first + tile).min(nt);
+                let count = end - first;
+                let keys = n - nt + end;
+                for (i, (src, width)) in [(q,4096), (iq,512), (iw,4)].into_iter().enumerate() {
+                    be.put(&src[first*width..end*width], &tmp, off[i]/4).ok()?;
+                }
+                be.nemo_select_half(addr(1), addr(2), ia, addr(3), addr(4), count, keys, 1.0 / 512f32.sqrt()).ok()?;
+                be.nemo_attend_half(addr(0), ka, va, addr(4), addr(5), keys-count, count, 16, 1.0/16.0).ok()?;
+                trip();
+                out.extend(be.get::<f32>(&tmp, off[5]/4, count*4096).ok()?);
+            }
+            Some(out)
+        }
+
         /// The persistent buffer holds the keys, values and index keys of just
         /// this layer. Only the appended suffix crosses PCIe after the first call.
         #[allow(clippy::too_many_arguments)]
@@ -2368,8 +2449,8 @@ pub fn swiglu_chunk(gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usi
     dev::get().and_then(|d| d.lock().unwrap().swiglu_chunk(gates, ups, downs, pairs, x, k, lim))
 }
 /// `Dev::relu2_chunk` on the open GPU path (None without one).
-pub fn relu2_chunk(ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
-    dev::get().and_then(|d| d.lock().unwrap().relu2_chunk(ups, downs, pairs, x, k, lim))
+pub fn relu2_chunk(ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32, rot: Option<(&[f32], usize)>) -> Option<Vec<f32>> {
+    dev::get().and_then(|d| d.lock().unwrap().relu2_chunk(ups, downs, pairs, x, k, lim, rot))
 }
 pub fn situ_experts(gus: &[Mat], downs: &[Mat], gs: &[f32], x: &[f32], beta: f32, lb: f32) -> Option<Vec<f32>> {
     dev::get().and_then(|d| d.lock().unwrap().situ_experts(gus, downs, gs, x, beta, lb))

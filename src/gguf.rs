@@ -467,6 +467,37 @@ impl Gguf {
         if read { crate::weights::ram_budget(); }
         let ple_only = Self::is_ple_only(&tensors);
         let use_arena = read && !ple_only && moe.arena && arena_wanted(mmap.0.len());
+        #[cfg(target_os = "linux")]
+        if read && !use_arena && std::env::var("STRATA_NEMO_RAM").as_deref() == Ok("1")
+            && meta.get("general.architecture").and_then(Value::as_str) == Some("nemochonk")
+            && tensors.contains_key("token_embd.weight") && tensors.values().any(|t| is_expert(&t.name)) {
+            // Private copies of the embedding and all expert slots, including the
+            // backing store for slots that may later be evicted from VRAM.
+            let mut ranges = Vec::new();
+            for t in tensors.values().filter(|t| is_expert(&t.name) || t.name == "token_embd.weight") {
+                let ty = GgmlType::from_u32(t.ty)?;
+                let n = ty.row_bytes(t.dims[0]) * t.dims[1..].iter().product::<u64>() as usize;
+                let start = data_offset + t.offset as usize;
+                ranges.push((start, n));
+            }
+            ranges.sort_unstable();
+            let need: usize = ranges.iter().map(|r| r.1).sum();
+            let available = || crate::memory::available_ram().unwrap_or_default() as usize;
+            anyhow::ensure!(available() >= need + (2 << 30),
+                "NemoChonk needs {} MiB for host weights plus 2 GiB free. Close other applications or set STRATA_NEMO_RAM=0", need >> 20);
+            // SAFETY: as for the original mapping, the GGUF stays immutable.
+            // MAP_PRIVATE prevents writes reaching the file. Freeze before publishing.
+            let mut private = unsafe { memmap2::MmapOptions::new().map_copy(&f)? };
+            for (at, n) in ranges {
+                anyhow::ensure!(available() > (1 << 30), "Low memory while loading NemoChonk host weights");
+                for page in private[at..at + n].chunks_mut(4096) {
+                    page[0] = std::hint::black_box(page[0]);
+                }
+                if n != 0 { private[at + n - 1] = std::hint::black_box(private[at + n - 1]); }
+            }
+            mmap.0 = Bytes::File(private.make_read_only()?);
+            crate::say!("NemoChonk: {} MiB of experts and token embeddings in private RAM", need >> 20);
+        }
         let mut preload_state = PreloadState::default();
         if !ple_only {
             // When `--arena` copies the file into anonymous memory right below, count its bytes in `MAPPED` without

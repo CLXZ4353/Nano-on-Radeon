@@ -364,6 +364,8 @@ pub trait Backend: Send {
     /// Zeroed host memory of `words` u32 that kernels read and write at the `Buf` address. The host pointer is
     /// valid while the `Buf` lives.
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)>;
+    /// Coherent mailbox for GPU output read in bulk by the host after a signal.
+    fn read_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> { self.host_mailbox(words) }
     /// Host memory of `bytes` that `dtod`, `get` and `put` reach, for state the device copies in and out rarely (the
     /// saved state of each `--parallel` slot), so that it takes RAM instead of VRAM. `None` where the backend has
     /// none; the caller then allocates VRAM.
@@ -556,11 +558,33 @@ pub trait Backend: Send {
     fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_kv not implemented", self.name())
     }
+    /// Packed binary16 K, V and index keys. Projections and outputs remain f32.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_kv_half(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_kv not implemented", self.name())
+    }
     /// Nano's four 128-wide index heads. Write the best min(2048, nk-nt+t+1)
     /// causal key positions in ascending order to ids[t][2048]. Scratch is nt*nk words.
     #[allow(clippy::too_many_arguments)]
     fn nemo_select(&self, _q: u64, _w: u64, _k: u64, _scratch: u64, _ids: u64, _nt: usize, _nk: usize, _scale: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: Nano key selection unavailable", self.name())
+    }
+    /// Packed binary16 K, V and index keys. Projections and outputs remain f32.
+    #[allow(clippy::too_many_arguments)]
+    /// Scratch requires nt*nk + 65538 u32 words for the parallel radix histograms.
+    fn nemo_select_half(&self, _q: u64, _w: u64, _k: u64, _scratch: u64, _ids: u64, _nt: usize, _nk: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Nano key selection unavailable", self.name())
+    }
+    /// Weighted sum and RMS normalization for the 10 x 768 Nano experts.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_finish(&self, _rows: u64, _order: u64, _weights: u64, _norm: u64, _out: u64, _gpu: usize, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Nemo expert combine unavailable", self.name())
+    }
+    /// Decode one query with 256-wide heads and packed K/V. Zero ids selects
+    /// consecutive keys. Scratch holds 32 * 260 f32 values per query head.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_split(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _out: u64, _tmp: u64, _n: usize, _nh: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: split attention unavailable", self.name())
     }
     /// Nano attention using nemo_select's position lists. Q and output are
     /// [nt][nh][256], K and V are [p0+nt][256], all f32.
@@ -568,9 +592,22 @@ pub trait Backend: Send {
     fn nemo_attend(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _out: u64, _p0: usize, _nt: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: Nano sparse attention unavailable", self.name())
     }
+    /// Packed binary16 K, V and index keys. Projections and outputs remain f32.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attend_half(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _out: u64, _p0: usize, _nt: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Nano sparse attention unavailable", self.name())
+    }
     /// NemoChonk attention, one token: `nh` query heads over one K/V head, softmax over the first `n` (<= 2048) cached keys.
     #[allow(clippy::too_many_arguments)]
+    fn nemo_ln(&self, _x: u64, _w: u64, _b: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_ln not implemented", self.name())
+    }
     fn nemo_attn(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _n: usize, _hd: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_attn not implemented", self.name())
+    }
+    /// Packed binary16 K, V and index keys. Projections and outputs remain f32.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attn_half(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _n: usize, _hd: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_attn not implemented", self.name())
     }
     /// NemoChonk attention, a chunk of `nt` queries from position `p0`, plain causal over the `p0 + nt` (<= 2048) cached keys.
@@ -579,6 +616,10 @@ pub trait Backend: Send {
         anyhow::bail!("{}: nemo_attn_chunk not implemented", self.name())
     }
     /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
+    fn relu_hadamard(&self, x: u64, signs: u64, n: usize, block: usize, rows: usize, lim: f32) -> anyhow::Result<()> {
+        self.relu_sqr(x, n * rows, lim)?;
+        self.hadamard(x, 0, signs, 0, x, n, block, rows)
+    }
     fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
