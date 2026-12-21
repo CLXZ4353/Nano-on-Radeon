@@ -1,6 +1,6 @@
 # Nano on Radeon
 
-![Rust](https://img.shields.io/badge/Rust-native-292524) ![Vulkan](https://img.shields.io/badge/Vulkan-RADV-A41E22) ![GPU](https://img.shields.io/badge/Radeon-RX%207800%20XT-BA2025) ![Context](https://img.shields.io/badge/context-262%2C144-146B63)
+![Rust](https://img.shields.io/badge/Rust-native-292524) ![Vulkan](https://img.shields.io/badge/Vulkan-RADV-A41E22) ![GPU](https://img.shields.io/badge/Radeon-16%20GiB-BA2025) ![Context](https://img.shields.io/badge/context-262%2C144-146B63)
 
 **Run Mistral Nano locally on a 16 GB Radeon.** This independent fork of
 [RustingStrata](https://github.com/RustingStudio/RustingStrata) focuses on long-context
@@ -11,7 +11,7 @@ and VRAM and serves text and images through an OpenAI-compatible endpoint.
 
 | Full-window decode | Context used | Hardware |
 | :--- | :--- | :--- |
-| **46.22–53.20 tokens/s** | 261,632 input + 512 output | RX 7800 XT · Ryzen 7 7800X3D · 30 GiB usable RAM |
+| **46.22–53.20 tokens/s** | 261,632 input + 512 output | 16 GiB Radeon · 8-core CPU · 30 GiB usable RAM |
 
 Two measured runs, one slot, no cached prompt tokens. Prompt processing took
 about 13 minutes per run. These figures describe the setup below, not a speed
@@ -19,7 +19,7 @@ guarantee on other prompts or hardware.
 
 ## Why this fork?
 
-Choose this branch for the RX 7800 XT launch profile, packed long-context
+Choose this branch for the Radeon Vulkan launch profile, packed long-context
 attention, asynchronous Vulkan routing, CPU/GPU expert execution and Pixtral
 image input. For general releases and the latest upstream models, visit
 [RustingStudio](https://github.com/RustingStudio/RustingStrata).
@@ -30,9 +30,9 @@ The original author does not maintain this fork.
 
 ## Hardware and launch
 
-- Radeon RX 7800 XT, 16 GiB VRAM, Vulkan RADV NAVI32 (Mesa 26.3.2)
-- Ryzen 7 7800X3D, 30 GiB usable RAM, Kingston SA400S37480G SATA SSD
-- Arch Linux, kernel 7.3.9-zen1-1-zen, Rust 1.100.1, release build
+- AMD Radeon RDNA 3 GPU with 16 GiB VRAM, Vulkan via Mesa RADV
+- AMD x86-64 CPU with 8 cores and 16 threads, 30 GiB usable RAM, SATA SSD
+- Linux x86-64, Rust release build
 - 12.4 GB GPU weight budget, file-backed GGUF, one request at a time
 - FP16 Pixtral projector loaded during measurement, text prompts, no draft model
 
@@ -41,7 +41,7 @@ Build from this branch with Git and Rust installed and a working Vulkan driver. 
 `mmproj-Nano-95B-A7B-F16.gguf`. Weights are supplied separately.
 
 ```bash
-git clone --branch mistral-nano-rx7800xt https://github.com/CLXZ4353/Nano-on-Radeon.git "$HOME/rustingstrata-fix"
+git clone https://github.com/CLXZ4353/Nano-on-Radeon.git "$HOME/rustingstrata-fix"
 cd "$HOME/rustingstrata-fix"
 cargo build --release --bin rustingstrata
 export NEMO_DIR="$HOME/qwen4-strata/models-mistral-gyro"
@@ -131,7 +131,7 @@ curl -sS http://127.0.0.1:1234/v1/chat/completions \
 
 | Area | Source |
 | --- | --- |
-| RX 7800 XT settings | [Launcher](tools/nemo-7800xt.sh) |
+| Radeon profile | [Launcher](tools/nemo-7800xt.sh) |
 | Host cache and routing | [Forward pass](src/nemochonk/forward.rs) |
 | GPU execution | [Device operations](src/nemochonk/dev.rs) |
 | Sparse attention | [Parallel softmax](src/vulkan/shaders/nemo_split.comp) |
