@@ -1,0 +1,90 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 q; F32 w; U16 k; U32 scores; uint nt; uint nk; float scale; } p;
+// Reuse each query load across adjacent keys. Each score retains the
+// four-term lane dot and the same warp reduction as a single query.
+#ifndef KEYS
+#define KEYS 1
+#endif
+#if KEYS == 16
+#define QUERY_ROWS 16
+void main() {
+    uint t0 = gl_WorkGroupID.y * QUERY_ROWS, j = (gl_WorkGroupID.x * 8 + WARP)*KEYS;
+    if (j >= p.nk) return;
+    // Each octet owns four keys. One lane computes the four dot
+    // products that originally occupied lanes col + {0, 8, 16, 24}
+    // for each key. Load the keys once for sixteen causal queries.
+    uint first = j + (LANE >> 3)*4;
+    uint col = LANE & 7;
+    float key[KEYS][4];
+    [[unroll]] for (uint a = 0; a < KEYS; ++a)
+        [[unroll]] for (uint r = 0; r < 4; ++r)
+            key[a][r] = unpackHalf2x16(uint(p.k.v[min(first+a%4,p.nk-1)*128 + col + a/4*8 + r*32])).x;
+    [[unroll]] for (uint b = 0; b < QUERY_ROWS; ++b) {
+        uint t = t0 + b;
+        if (t >= p.nt || j > p.nk - p.nt + t) continue;
+        float sum = 0.;
+        [[unroll]] for (uint h = 0; h < 4; ++h) {
+            // Keep the fused dots and the original reduction tree distinct.
+            // Reassociation here can change the selected token IDs.
+            precise float s[KEYS];
+            [[unroll]] for (uint a = 0; a < KEYS; ++a) s[a]=0.;
+            [[unroll]] for (uint r = 0; r < 4; ++r) {
+                [[unroll]] for (uint z = 0; z < 4; ++z) {
+                    float q = p.q.v[(t*4+h)*128 + col + z*8 + r*32];
+                    [[unroll]] for (uint a = z*4; a < (z+1)*4; ++a) s[a] = fma(q,key[a][r],s[a]);
+                }
+            }
+            // Distances 16 and 8 are now local. Distances 4, 2 and 1
+            // finish within the octet, leaving a key per lane pair.
+            [[unroll]] for (uint a = 0; a < 8; ++a) s[a] += s[a+8];
+            [[unroll]] for (uint a = 0; a < 4; ++a) s[a] += s[a+4];
+            [[unroll]] for (uint halfKeys = 2; halfKeys > 0; halfKeys >>= 1) {
+                uint offset = halfKeys * 2;
+                bool high = (LANE & offset) != 0;
+                [[unroll]] for (uint a = 0; a < halfKeys; ++a) {
+                    float lo = s[a], hi = s[a + halfKeys];
+                    s[a] = (high ? hi : lo) + subgroupShuffleXor(high ? lo : hi, offset);
+                }
+            }
+            float x = s[0];
+            x += subgroupShuffleXor(x, 1);
+            sum += max(0.,x) * p.w.v[t*4+h] * p.scale;
+        }
+        uint u = floatBitsToUint(sum), k = j + LANE / 2;
+        if ((LANE & 1) == 0 && k <= p.nk-p.nt+t)
+            p.scores.v[t*p.nk+k] = u ^ (u >> 31 != 0 ? 0xffffffffu : 0x80000000u);
+    }
+}
+#else
+#define QUERY_ROWS 4
+void main() {
+    uint t0 = gl_WorkGroupID.y * QUERY_ROWS, j = (gl_WorkGroupID.x * 8 + WARP)*KEYS;
+    if (j >= p.nk) return;
+    float key[KEYS][4];
+    [[unroll]] for (uint a = 0; a < KEYS; ++a)
+        [[unroll]] for (uint r = 0; r < 4; ++r)
+            key[a][r] = unpackHalf2x16(uint(p.k.v[min(j+a,p.nk-1)*128 + LANE + r*32])).x;
+    [[unroll]] for (uint b = 0; b < QUERY_ROWS; ++b) {
+        uint t = t0 + b;
+        if (t >= p.nt || j > p.nk - p.nt + t) continue;
+        float sum[KEYS];
+        [[unroll]] for (uint a = 0; a < KEYS; ++a) sum[a]=0.;
+        [[unroll]] for (uint h = 0; h < 4; ++h) {
+            float s[KEYS];
+            [[unroll]] for (uint a = 0; a < KEYS; ++a) s[a]=0.;
+            [[unroll]] for (uint r = 0; r < 4; ++r) {
+                float q = p.q.v[(t*4+h)*128 + LANE + r*32];
+                [[unroll]] for (uint a = 0; a < KEYS; ++a) s[a] += q*key[a][r];
+            }
+            [[unroll]] for (uint a = 0; a < KEYS; ++a)
+                sum[a] += max(0.,warp_sum(s[a])) * p.w.v[t*4+h] * p.scale;
+        }
+        [[unroll]] for (uint a = 0; a < KEYS; ++a) {
+            uint u = floatBitsToUint(sum[a]);
+            if (LANE == 0 && j+a <= p.nk-p.nt+t) p.scores.v[t*p.nk+j+a] = u ^ (u >> 31 != 0 ? 0xffffffffu : 0x80000000u);
+        }
+    }
+}
+#endif

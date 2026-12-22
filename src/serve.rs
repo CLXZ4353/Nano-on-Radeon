@@ -1187,6 +1187,36 @@ impl Usage {
         }
     }
 
+    /// Reuse a single spare inode on Linux to avoid filesystem metadata
+    /// reads for every new usage file. The ordinary lock still serializes
+    /// updates across servers. Never count warm-up as a request.
+    #[cfg(target_os = "linux")]
+    pub fn warm(path: &Path) -> anyhow::Result<()> {
+        if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+        let lock = std::fs::File::options().write(true).create(true).truncate(false).open(path.with_extension("json.lock"))?;
+        lock.lock()?;
+        let _ = Self::load(path)?;
+        let tmp = path.with_extension("json.tmp");
+        let spare = std::fs::File::options().write(true).create(true).truncate(false).open(tmp)?;
+        spare.metadata()?;
+        Ok(())
+    }
+
+    /// Atomically exchange the completed update and the previous record.
+    /// Fall back to the portable rename on first use or unsupported filesystems.
+    #[cfg(target_os = "linux")]
+    fn exchange(tmp: &Path, path: &Path) -> bool {
+        use std::{ffi::CString, os::unix::{ffi::OsStrExt, fs::MetadataExt}};
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) { return false; }
+        let (Ok(a), Ok(b)) = (CString::new(tmp.as_os_str().as_bytes()), CString::new(path.as_os_str().as_bytes())) else { return false };
+        unsafe extern "C" {
+            fn renameat2(oldfd: i32, old: *const std::ffi::c_char, newfd: i32, new: *const std::ffi::c_char, flags: u32) -> i32;
+        }
+        // SAFETY: both paths are live, nul-terminated C strings. AT_FDCWD
+        // and RENAME_EXCHANGE request a single atomic namespace operation.
+        unsafe { renameat2(-100, a.as_ptr(), -100, b.as_ptr(), 2) == 0 }
+    }
+
     /// Adds one request to `path` (written to a temporary file and renamed, so a crash leaves the old totals).
     pub fn add(path: &Path, key: &str, l: &Last) -> anyhow::Result<()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1200,6 +1230,12 @@ impl Usage {
         u.keys.entry(key.to_string()).or_default().add(l);
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&u)?)?;
+        #[cfg(target_os = "linux")]
+        if std::env::var("STRATA_NEMO_SPLIT").as_deref() == Ok("1") && Self::exchange(&tmp, path) {
+            // Discard the previous stats, retaining only an empty temporary file.
+            std::fs::File::options().write(true).truncate(true).open(tmp)?;
+            return Ok(());
+        }
         Ok(std::fs::rename(&tmp, path)?)
     }
 
@@ -1272,6 +1308,27 @@ mod usage_tests {
     }
 
     use super::{Last, Usage, date};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn usage_warm_does_not_change_totals() {
+        let dir = std::env::temp_dir().join(format!("strata-warm-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("usage.json");
+        Usage::warm(&path).unwrap();
+        assert!(!path.exists());
+        Usage::add(&path, "open", &Last { model: "test".into(), ..Default::default() }).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        Usage::warm(&path).unwrap();
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        let tmp = path.with_extension("json.tmp");
+        assert_eq!(tmp.metadata().unwrap().len(), 0);
+        std::fs::write(&tmp, b"{}").unwrap();
+        assert!(Usage::exchange(&tmp, &path));
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        assert_eq!(std::fs::read(&tmp).unwrap(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn usage_from_two_servers() {

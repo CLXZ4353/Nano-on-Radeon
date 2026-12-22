@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export NEMO_DIR="${NEMO_DIR:-$HOME/Desktop/mistral5/ddb3861}"
 PORT=${PORT:-1234}
 [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || exit 2
-model="$HOME/qwen4-strata/models-mistral-gyro/NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf"
+model="$NEMO_DIR/NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf"
 for pid in $(pgrep -u "$UID" -x rustingstrata || true); do
   exe=$(readlink "/proc/$pid/exe" || true)
   [[ ${exe%" (deleted)"} == "$HOME/rustingstrata-fix/target/release/rustingstrata" ]] || continue

@@ -1,33 +1,107 @@
 #version 460
-layout(local_size_x = 256) in;
+#ifndef SELECT_THREADS
+#define SELECT_THREADS 256
+#endif
+layout(local_size_x = SELECT_THREADS) in;
+const uint threads = SELECT_THREADS;
+#ifdef NEMO_WAVE32
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
 #include "common.glsl"
-// Find the 2048th greatest score by descending bytes. Count strict winners
+// Find the 2048th greatest score by descending radix digits. Count strict winners
 // and ties in contiguous ranges so the earliest positions win equal scores.
 layout(push_constant) uniform P { U32 scores; U32 ids; uint nt; uint nk; } p;
-// Spread hot radix bins across 8 independent counters at long contexts.
-shared uint bins[2048];
+// Replicate hot bins so ties do not serialize every atomic update.
+#if SELECT_THREADS == 1024
+shared uint bins[2048 * 4];
+#else
+shared uint bins[256 * 8];
+#endif
 shared uint hist[256], ties[256], threshold, rank;
+void countBin(uint j, uint t, uint i, uint mask, int shift, uint shards, uint digitMask) {
+    uint v = p.scores.v[t*p.nk+j];
+    if ((v & mask) == threshold) atomicAdd(bins[((v >> shift) & digitMask) * shards + (i & (shards - 1))], 1u);
+}
+#ifdef NEMO_WAVE32
+void countWinners(uint j, uint t, inout uint gt, inout uint eq) {
+    uint v = p.scores.v[t*p.nk+j];
+    gt += uint(v > threshold);
+    eq += uint(v == threshold);
+}
+void emitWave(uint base, uint t, uint lane, uint end, inout uint pos, inout uint left) {
+    uint j = base + lane;
+    uint v = j < end ? p.scores.v[t*p.nk+j] : 0;
+    uvec4 same = subgroupBallot(j < end && v == threshold);
+    uint tie_index = subgroupBallotExclusiveBitCount(same);
+    bool accept = j < end && (v > threshold || (v == threshold && tie_index < left));
+    left -= min(left,subgroupBallotBitCount(same));
+    uvec4 selected = subgroupBallot(accept);
+    uint dst = pos + subgroupBallotExclusiveBitCount(selected);
+    if (accept && dst < 2048) p.ids.v[t*2048+dst] = j;
+    pos += subgroupBallotBitCount(selected);
+}
+#endif
+
+// Unroll independent score reads in groups of eight. Each tail keeps
+// the original causal bounds and ballot order for partial waves.
 void main() {
     uint t = gl_WorkGroupID.x, i = gl_LocalInvocationID.x, n = p.nk - p.nt + t + 1;
     if (n <= 2048) {
-        for (uint j = i; j < n; j += 256) p.ids.v[t*2048+j] = j;
+        for (uint j = i; j < n; j += threads) p.ids.v[t*2048+j] = j;
         return;
     }
     if (i == 0) { threshold = 0; rank = 2048; }
     barrier();
     uint mask = 0;
+#if SELECT_THREADS == 1024
+    // A wide group covers 1024 or 2048 bins, one or two per thread.
+    // Read the scores three times, processing 10, 11 and 11 bits.
+    for (uint pass = 0; pass < 3; ++pass) {
+        int shift = int((2-pass)*11);
+        uint count = pass == 0 ? 1024 : 2048;
+        const uint shards = 4;
+#else
     for (int shift = 24; shift >= 0; shift -= 8) {
+        const uint count = 256;
         uint shards = n >= 16384 ? 8 : 1;
-        for (uint j = i; j < 256 * shards; j += 256) bins[j] = 0;
+#endif
+        for (uint j = i; j < count * shards; j += threads) bins[j] = 0;
         barrier();
-        for (uint j = i; j < n; j += 256) {
-            uint v = p.scores.v[t*p.nk+j];
-            if ((v & mask) == threshold) atomicAdd(bins[((v >> shift) & 255) * shards + (i & (shards - 1))], 1u);
+        uint j = i;
+        for (; j + 7*threads < n; j += 8*threads) {
+            [[unroll]] for (uint z = 0; z < 8; ++z)
+                countBin(j + z*threads, t, i, mask, shift, shards, count-1);
         }
+        for (; j < n; j += threads) countBin(j, t, i, mask, shift, shards, count-1);
         barrier();
+#if SELECT_THREADS == 1024
+        // Descending ranges. Only the lane containing the desired rank
+        // updates the shared prefix, after all lanes have read the old rank.
+        uint per = count / threads;
         uint total = 0;
-        for (uint j = 0; j < shards; ++j) total += bins[i * shards + j];
-        hist[i] = total;
+        for (uint bin = 0; bin < per*shards; ++bin)
+            total += bins[(threads-1-i)*per*shards + bin];
+        uint group = subgroupAdd(total);
+        uint before = subgroupExclusiveAdd(total);
+        if (LANE == 0) hist[WARP] = group;
+        uint target = rank;
+        barrier();
+        for (uint w = 0; w < WARP; ++w) before += hist[w];
+        if (before < target && target <= before + total) {
+            uint r = target - before;
+            for (uint z = 0; z < per; ++z) {
+                uint b = count-1-i*per-z, pop = 0;
+                for (uint q = 0; q < shards; ++q) pop += bins[b*shards+q];
+                if (r <= pop) { threshold |= b << shift; rank = r; break; }
+                r -= pop;
+            }
+        }
+#else
+        if (i < 256) {
+            uint total = 0;
+            for (uint bin = 0; bin < shards; ++bin) total += bins[i * shards + bin];
+            hist[i] = total;
+        }
         barrier();
         if (i == 0) {
             uint r = rank;
@@ -36,9 +110,39 @@ void main() {
                 r -= hist[b];
             }
         }
-        mask |= 255u << shift;
+#endif
+        mask |= (count-1) << shift;
         barrier();
     }
+#ifdef NEMO_WAVE32
+    // Each wave takes an adjacent range. The prefix of accepted ties
+    // determines how many threshold positions to keep in that range.
+    uint warp = WARP, lane = LANE;
+    const uint waves = threads / 32;
+    uint start = n*warp/waves, end = n*(warp+1)/waves;
+    uint gt = 0, eq = 0;
+    uint j = start+lane;
+    for (; j + 224 < end; j += 256) {
+        [[unroll]] for (uint z = 0; z < 8; ++z)
+            countWinners(j + z*32, t, gt, eq);
+    }
+    for (; j < end; j += 32) countWinners(j, t, gt, eq);
+    gt = subgroupAdd(gt); eq = subgroupAdd(eq);
+    if (lane == 0) { hist[warp] = gt; ties[warp] = eq; }
+    barrier();
+    uint pos = 0, left = rank;
+    for (uint b = 0; b < warp; ++b) {
+        uint take = min(left,ties[b]);
+        pos += hist[b]+take;
+        left -= take;
+    }
+    uint base = start;
+    for (; base + 224 < end; base += 256) {
+        [[unroll]] for (uint z = 0; z < 8; ++z)
+            emitWave(base + z*32, t, lane, end, pos, left);
+    }
+    for (; base < end; base += 32) emitWave(base, t, lane, end, pos, left);
+#else
     uint start = n*i/256, end = n*(i+1)/256;
     uint gt = 0, eq = 0;
     for (uint j = start; j < end; ++j) {
@@ -65,4 +169,5 @@ void main() {
             if (v == threshold) --left;
         }
     }
+#endif
 }

@@ -357,6 +357,41 @@ impl Gguf {
         (&m.1, (*o as u64) + t.offset)
     }
 
+    /// Discard only full interior pages of a GPU-resident expert. The private
+    /// mapping contains byte-identical copies, so even a fallback CPU read
+    /// sees the original file. Never discard anonymous arena storage.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn release_nemo_copy(&self, data: &[u8]) -> anyhow::Result<usize> {
+        for (m, _) in &self.files {
+            let Bytes::File(map) = &m.0 else { continue };
+            let Some(off) = (data.as_ptr() as usize).checked_sub(map.as_ptr() as usize) else { continue };
+            if off > map.len() || data.len() > map.len() - off { continue; }
+            let start = off.next_multiple_of(4096);
+            let len = ((off + data.len()) & !4095).saturating_sub(start);
+            if len > 0 {
+                // SAFETY: immutable GGUF, no value changes in the private
+                // mapping, and only pages entirely inside this slice.
+                unsafe { map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, len)?; }
+            }
+            return Ok(len);
+        }
+        anyhow::bail!("split expert is not backed by a GGUF file")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn keep_nemo_vision(&mut self) -> anyhow::Result<()> {
+        for (m, _) in &mut self.files {
+            let len = m.0.len();
+            anyhow::ensure!(crate::memory::available_ram().unwrap_or_default() >= len as u64 + (2 << 30),
+                "insufficient RAM for resident vision projector plus 2 GiB reserve");
+            let mut copy = memmap2::MmapMut::map_anon(len)?;
+            copy.copy_from_slice(&m.0);
+            m.0 = Bytes::Anon(copy);
+            crate::say!("NemoChonk: {} MiB vision in private RAM", len >> 20);
+        }
+        Ok(())
+    }
+
     /// The mapped byte ranges of the routed-expert tensors: (file index, byte offset, length), page-aligned outward.
     /// `STRATA_MLOCK_EXPERTS` locks these (they are what a prompt streams; the rest of the file — dense weights, the
     /// n-gram table — reads through the page cache). Ranges are merged before they are returned, so overlapping or
@@ -488,6 +523,8 @@ impl Gguf {
             // SAFETY: as for the original mapping, the GGUF stays immutable.
             // MAP_PRIVATE prevents writes reaching the file. Freeze before publishing.
             let mut private = unsafe { memmap2::MmapOptions::new().map_copy(&f)? };
+            let split = std::env::var("STRATA_NEMO_SPLIT").as_deref() == Ok("1");
+            if split { private.advise(memmap2::Advice::Sequential)?; }
             for (at, n) in ranges {
                 anyhow::ensure!(available() > (1 << 30), "Low memory while loading NemoChonk host weights");
                 for page in private[at..at + n].chunks_mut(4096) {
@@ -495,6 +532,8 @@ impl Gguf {
                 }
                 if n != 0 { private[at + n - 1] = std::hint::black_box(private[at + n - 1]); }
             }
+            // Do not speculatively fetch discarded pages on a neighboring fault.
+            if split { private.advise(memmap2::Advice::Random)?; }
             mmap.0 = Bytes::File(private.make_read_only()?);
             crate::say!("NemoChonk: {} MiB of experts and token embeddings in private RAM", need >> 20);
         }
@@ -1298,6 +1337,26 @@ mod tests {
         b.resize(b.len().next_multiple_of(GGUF_ALIGNMENT), 0);
         b.resize(b.len() + off, 0);
         std::fs::write(path, &b).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nemo_release_preserves_edges_and_rejects_anonymous_memory() {
+        let p = std::env::temp_dir().join(format!("strata-{}-split.gguf", std::process::id()));
+        write_gguf(&p, &[("test.weight", 16384)]);
+        let mut g = Gguf::head(&p).unwrap();
+        let file = std::fs::File::open(&p).unwrap();
+        let mut copy = unsafe { memmap2::MmapOptions::new().map_copy(&file).unwrap() };
+        copy[4095] = 17;
+        copy[12288] = 29;
+        g.files[0].0.0 = Bytes::File(copy.make_read_only().unwrap());
+        let bytes = &g.files[0].0.0;
+        assert_eq!(g.release_nemo_copy(&bytes[4095..12289]).unwrap(), 8192);
+        assert_eq!((bytes[4095], bytes[12288]), (17, 29));
+        assert_eq!(g.release_nemo_copy(&bytes[1..4000]).unwrap(), 0);
+        g.files[0].0.0 = Bytes::Anon(memmap2::MmapMut::map_anon(8192).unwrap());
+        assert!(g.release_nemo_copy(&g.files[0].0.0).is_err());
+        std::fs::remove_file(p).unwrap();
     }
 
     /// A codebook is transposed only when stored rank-first; the rank, not the longer side, decides, so a square or

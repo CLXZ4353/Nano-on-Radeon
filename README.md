@@ -46,6 +46,7 @@ cd "$HOME/rustingstrata-fix"
 cargo build --release --bin rustingstrata
 export NEMO_DIR="$HOME/qwen4-strata/models-mistral-gyro"
 export NEMO_ADDR=127.0.0.1:1234
+export STRATA_NEMO_TURNS=1
 tools/nemo-7800xt.sh
 ```
 
@@ -54,7 +55,21 @@ Check `curl http://127.0.0.1:1234/health` from another terminal. Look for
 `/v1/chat/completions`. The foreground launcher defaults to port 1235 if
 `NEMO_ADDR` is unset. Set `NEMO_VISION=0` to skip the projector. The optional
 desktop helpers in `tools/mistral5/` assume a checkout at
-`$HOME/rustingstrata-fix`, the model directory above and port 1234.
+`$HOME/rustingstrata-fix`, port 1234 and both GGUF files in
+`$HOME/Desktop/mistral5/ddb3861` unless you set `NEMO_DIR`. The desktop
+launcher enables cached turns and split residency by default. Allow about
+25 GiB of available host RAM at startup or set `STRATA_NEMO_SPLIT=0`.
+
+### Cached turns with images
+
+With `STRATA_NEMO_TURNS=1`, adding an image can reuse earlier text. Subsequent
+turns can reuse the same history when tokens and projected image rows match.
+The vision encoder still processes each submitted image. Editing or removing
+earlier images can require a full prefill.
+
+Run `python3 tools/check-nemo-image-cache.py` with Pillow against an idle
+server on port 1234. See the [benchmark report](docs/NEMO-HOUR.md) for
+the re-encoded model, memory settings and cache measurements.
 
 ## Where the time went
 

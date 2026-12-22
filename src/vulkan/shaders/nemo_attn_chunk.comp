@@ -23,7 +23,14 @@ void main() {
     // Scores: a warp takes every nw-th key, its lanes the head's elements.
     for (uint j = warp; j < n; j += nw) {
         float s = 0.0;
-        for (uint e = lane; e < hd; e += 32) s += p.q.v[qa + e] * p.kc.v[j * hd + e];
+        if (hd == 256) {
+            [[unroll]] for (uint r = 0; r < 8; ++r) {
+                uint e = lane + r * 32;
+                s += p.q.v[qa + e] * p.kc.v[j * hd + e];
+            }
+        } else {
+            for (uint e = lane; e < hd; e += 32) s += p.q.v[qa + e] * p.kc.v[j * hd + e];
+        }
         s = warp_sum(s);
         if (lane == 0) sc[j] = s * p.scale;
     }
@@ -39,7 +46,14 @@ void main() {
     barrier();
     for (uint d = tid; d < hd; d += 256) {
         float acc = 0.0;
-        for (uint j = 0; j < n; j++) acc += sc[j] * p.vc.v[j * hd + d];
+        // Issue independent cache loads together while preserving the sum order.
+        uint j = 0;
+        for (; j + 16 <= n; j += 16) {
+            [[unroll]] for (uint r = 0; r < 16; ++r) {
+                acc += sc[j+r] * p.vc.v[(j+r) * hd + d];
+            }
+        }
+        for (; j < n; ++j) acc += sc[j] * p.vc.v[j * hd + d];
         p.o.v[qa + d] = acc;
     }
 }

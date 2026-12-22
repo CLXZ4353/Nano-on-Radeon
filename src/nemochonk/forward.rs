@@ -150,15 +150,71 @@ struct Kv {
     // Device mirror for sparse attention. Reset and device-to-host transitions
     // replace the whole Kv, so a new sequence cannot reuse stale rows.
     packed_rows: usize,
+    // Prefix kept only in the device cache. Host vectors hold the new suffix.
+    device_prefix: usize,
     sparse: Option<crate::deepseek::mat::dev::NemoSparse>,
 }
 
 impl Kv {
-    fn new(kv8: bool) -> Self { Kv { k: KvStore::new(kv8), v: KvStore::new(kv8), idx: KvStore::new(kv8), packed_rows: 0, sparse: None } }
+    fn new(kv8: bool) -> Self { Kv { k: KvStore::new(kv8), v: KvStore::new(kv8), idx: KvStore::new(kv8), packed_rows: 0, device_prefix: 0, sparse: None } }
+}
+
+/// GGUF addresses remain the device cache keys. When the adaptive cache
+/// evicts either half of a GPU-only pair, restore both compressed matrices
+/// before overwriting the first one. Partial pairs can execute on the CPU.
+#[derive(Default)]
+pub(crate) struct ExpertBacking {
+    gpu_only: std::collections::HashMap<usize, [(usize, usize); 2]>,
+    restored: std::collections::HashMap<usize, Vec<u8>>,
+    pool: Vec<Vec<u8>>,
+}
+
+impl ExpertBacking {
+    #[cfg(target_os = "linux")]
+    fn release(&mut self, g: &Gguf, up: &[u8], down: &[u8]) -> Result<usize> {
+        let pair = [up, down].map(|b| (b.as_ptr() as usize, b.len()));
+        let mut bytes = 0;
+        for data in [up, down] {
+            let key = data.as_ptr() as usize;
+            if let Some(buf) = self.restored.remove(&key) {
+                if self.pool.len() < 8 { self.pool.push(buf); }
+            } else {
+                bytes += g.release_nemo_copy(data)?;
+            }
+            self.gpu_only.insert(key, pair);
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn restore(&mut self, d: &crate::deepseek::mat::dev::Dev, old: usize) -> Result<()> {
+        use crate::deepseek::mat::dev::gpu_of;
+        let Some(pair) = self.gpu_only.get(&old).copied() else { return Ok(()) };
+        for (key, len) in pair {
+            let &slot = d.ex.get(&key).ok_or_else(|| anyhow::anyhow!("missing GPU expert"))?;
+            let id = d.exs[slot].0;
+            let t = d.tensor(id);
+            anyhow::ensure!(t.bytes() == len, "expert cache size mismatch");
+            let mut buf = self.pool.pop().unwrap_or_default();
+            buf.resize(len, 0);
+            d.parts[gpu_of(id)].be.dtoh(&crate::backend::Buf::new(t.ptr, len, ()), 0, &mut buf)?;
+            self.restored.insert(key, buf);
+        }
+        for (key, _) in pair { self.gpu_only.remove(&key); }
+        Ok(())
+    }
+
+    pub(crate) fn bytes<'b>(&'b self, data: &'b [u8]) -> &'b [u8] {
+        self.restored.get(&(data.as_ptr() as usize)).map_or(data, |v| v.as_slice())
+    }
+
+    fn resolve<'b>(&'b self, m: Mat<'b>) -> Mat<'b> {
+        Mat { data: self.bytes(m.data), ..m }
+    }
 }
 
 pub struct NemoModel<'a> {
     pub cfg: NemoConfig,
+    split: Option<(&'a Gguf, std::sync::Mutex<ExpertBacking>)>,
     tok_embd: Mat<'a>,
     out_norm: Vec<f32>,
     out_w: Mat<'a>,
@@ -360,7 +416,43 @@ fn proj_x(jobs: &[(&Mat, &[&[f32]])]) -> Vec<Vec<f32>> {
 
 /// Several matrices applied to the same activations.
 fn proj(ms: &[&Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
+    if xs.len() > 4 && fast() && let Some(d) = crate::deepseek::mat::dev::get()
+        && let Some(y) = d.lock().unwrap().nemo_project(ms, xs) { return y; }
     proj_x(&ms.iter().map(|m| (*m, xs)).collect::<Vec<_>>())
+}
+
+// Append prompt projections directly to the binary16 cache. The legacy
+// path rounds to f16, expands to f32 and then packs the same values again.
+fn pack_prompt_kv(k: &mut Vec<u16>, v: &mut Vec<u16>, idx: &mut Vec<u16>,
+                  kp: &[f32], vp: &[f32], ik: &[f32], norm: &(Vec<f32>, Vec<f32>), eps: f32) {
+    use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
+    fn append(dst: &mut Vec<u16>, src: &[f32]) {
+        let start = dst.len();
+        dst.resize(start + src.len(), 0);
+        dst[start..].reinterpret_cast_mut::<f16>().convert_from_f32_slice(src);
+    }
+    append(k, kp);
+    append(v, vp);
+    let id = norm.0.len();
+    let start = idx.len();
+    idx.resize(start + ik.len(), 0);
+    idx[start..].par_chunks_mut(id).zip(ik.par_chunks(id))
+        .for_each_init(|| vec![0.; id], |tmp, (dst, row)| {
+            layer_norm(row, &norm.0, &norm.1, eps, tmp);
+            dst.reinterpret_cast_mut::<f16>().convert_from_f32_slice(tmp);
+        });
+}
+
+// Keep full GPU batches where sparse attention costs most. After two
+// full chunks (the dense attention region), shorten a few earlier batches
+// by at most 128 rows. The remaining length is a multiple of the chunk.
+// The caller only uses this for fresh long prompts with 1024-row chunks.
+fn balanced_prefix(len: usize) -> impl Iterator<Item = usize> {
+    let slack = (1024 - len % 1024) % 1024;
+    let count = if slack == 0 { 0 } else { 2 + slack.div_ceil(128) };
+    (0..count).map(move |i| {
+        if i < 2 { 1024 } else { 1024 - (slack - (i-2)*128).min(128) }
+    })
 }
 
 fn round_f16(x: &[f32]) -> impl Iterator<Item = f32> + '_ { x.iter().map(|&v| f16::from_f32(v).to_f32()) }
@@ -530,6 +622,7 @@ impl<'a> NemoModel<'a> {
         let kv8 = std::env::var_os("STRATA_NEMO_KV8").is_some_and(|v| v != "0");
         Ok(NemoModel {
             last_hidden: None,
+            split: None,
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w,
@@ -560,16 +653,41 @@ impl<'a> NemoModel<'a> {
         })
     }
 
+    /// One prompt boundary for tool clients that drop reasoning or reformat
+    /// calls. Only recurrent state needs copying. Device KV is append-only.
+    pub(super) fn turn_boundary(&mut self) -> Option<(usize, Vec<Rec>)> {
+        if self.ndev.is_none() || self.draft.is_some() || !self.on_device || self.kv8
+            || self.toks.is_empty() { return None; }
+        self.rec_to_host();
+        // Reading back the recurrent layers left the same state on device.
+        self.on_device = true;
+        Some((self.toks.len(), self.rec.clone()))
+    }
+
+    pub(super) fn reuse_boundary(&mut self, ids: &[u32], boundary: Option<(usize, Vec<Rec>)>) -> usize {
+        let Some((n, rec)) = boundary else { return 0 };
+        if !self.kv_dev || self.dev_rows != self.toks.len() || n > self.dev_rows
+            || n >= ids.len() || !ids.starts_with(&self.toks[..n]) { return 0; }
+        self.rec = rec;
+        self.on_device = false;
+        self.toks.truncate(n);
+        self.dev_rows = n;
+        self.last_hidden = None;
+        n
+    }
+
     /// Snapshot of the host state for speculative rollback: recurrent state clone, K/V lengths, fed-token count.
     pub fn snapshot(&mut self) -> (Vec<Rec>, Vec<(usize, usize, usize)>, usize) {
         self.rec_to_host();
         self.kv_to_host();
+        self.restore_prefixes();
         (self.rec.clone(), self.kv.iter().map(|k| (k.k.len(), k.v.len(), k.idx.len())).collect(), self.toks.len())
     }
 
     /// Restore a `snapshot`: truncate K/V (append-only) and drop device sparse mirrors (they rebuild lazily).
     pub fn restore(&mut self, snap: (Vec<Rec>, Vec<(usize, usize, usize)>, usize)) {
         let (rec, kv, nt) = snap;
+        self.restore_prefixes();
         self.rec = rec;
         for (k, (kl, vl, il)) in self.kv.iter_mut().zip(&kv) {
             k.k.truncate(*kl); k.v.truncate(*vl); k.idx.truncate(*il); k.sparse = None; k.packed_rows = 0;
@@ -627,6 +745,34 @@ impl<'a> NemoModel<'a> {
     pub fn mtp_snapshot(&self) -> (usize, usize, usize) {
         let d = self.draft.as_ref().expect("mtp draft");
         (d.kv_k.len(), d.kv_v.len(), d.kv_idx.len())
+    }
+
+    /// Release host copies of complete pairs after warm-up. Other experts and embeddings
+    /// retain their private copies, including partially uploaded pairs.
+    #[cfg(target_os = "linux")]
+    pub(super) fn split_residency(&mut self, g: &'a Gguf) -> Result<()> {
+        anyhow::ensure!(std::env::var("STRATA_NEMO_RAM").as_deref() == Ok("1"),
+            "STRATA_NEMO_SPLIT requires STRATA_NEMO_RAM=1");
+        let dev = crate::deepseek::mat::dev::get().ok_or_else(|| anyhow::anyhow!("split residency requires GPU"))?;
+        let d = dev.lock().unwrap();
+        let mut backing = ExpertBacking::default();
+        let mut released = 0;
+        let mut pairs = 0;
+        for layer in &self.layers {
+            let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &layer.ffn else { continue };
+            for e in 0..self.cfg.n_expert {
+                let up = up_exps.expert_host(e, self.cfg.n_expert);
+                let down = down_exps.expert_host(e, self.cfg.n_expert);
+                if d.resident(up.data) && d.resident(down.data) {
+                    released += backing.release(g, up.data, down.data)?;
+                    pairs += 1;
+                }
+            }
+        }
+        anyhow::ensure!(released > 0, "no complete GPU expert pairs after warm-up");
+        self.split = Some((g, std::sync::Mutex::new(backing)));
+        crate::say!("NemoChonk: {pairs} adaptive GPU pairs, released {} MiB duplicate host pages", released >> 20);
+        Ok(())
     }
 
     /// Fault in routed weights before serving, skipping pairs already cached on the GPU.
@@ -737,9 +883,15 @@ impl<'a> NemoModel<'a> {
     fn read(&self, xs: &[Vec<f32>], w: &[f32], norm: &[f32]) -> Vec<Vec<f32>> {
         let n = self.cfg.n_embd;
         xs.par_iter().map(|x| {
-            let sum: Vec<f32> = (0..n).map(|e| (0..3).map(|s| w[s] * x[s * n + e]).sum()).collect();
-            let mut out = vec![0f32; n];
-            rms_norm_w(&sum, norm, self.cfg.eps, &mut out);
+            let (a, bc) = x.split_at(n);
+            let (b, c) = bc.split_at(n);
+            let [wa, wb, wc] = [w[0], w[1], w[2]];
+            let mut out: Vec<f32> = a.iter().zip(b).zip(c)
+                .map(|((&a, &b), &c)| wa * a + wb * b + wc * c).collect();
+            // Keep the RMS reduction in the original order, normalize in place.
+            let ms = out.iter().map(|x| x * x).sum::<f32>() / n as f32;
+            let scale = 1.0 / (ms + self.cfg.eps).sqrt();
+            for (v, &w) in out.iter_mut().zip(norm) { *v = (*v * scale) * w; }
             out
         }).collect()
     }
@@ -748,11 +900,17 @@ impl<'a> NemoModel<'a> {
     fn write(&self, xs: &mut [Vec<f32>], h: &Hc, upd: &[Vec<f32>]) {
         let n = self.cfg.n_embd;
         xs.par_iter_mut().zip(upd).for_each(|(x, u)| {
-            let old = x.clone();
-            for o in 0..3 {
-                for e in 0..n {
-                    x[o * n + e] = (0..3).map(|i| h.mix[o * 3 + i] * old[i * n + e]).sum::<f32>() + h.write[o] * u[e];
-                }
+            // The three outputs depend only on the same input channel.
+            // Read all three scalars before overwriting any of them.
+            let (a, bc) = x.split_at_mut(n);
+            let (b, c) = bc.split_at_mut(n);
+            let m = &h.mix;
+            let w = &h.write;
+            for (((x, y), z), &v) in a.iter_mut().zip(b).zip(c).zip(u) {
+                let (i, j, k) = (*x, *y, *z);
+                *x = m[0]*i + m[1]*j + m[2]*k + w[0]*v;
+                *y = m[3]*i + m[4]*j + m[5]*k + w[1]*v;
+                *z = m[6]*i + m[7]*j + m[8]*k + w[2]*v;
             }
         });
     }
@@ -836,6 +994,26 @@ impl<'a> NemoModel<'a> {
         super::dev::AttnDims { nh: self.cfg.n_head, hd: self.cfg.head_dim, id: self.cfg.idx_dim, ih: self.cfg.idx_heads, top_k: self.cfg.idx_top_k }
     }
 
+    fn restore_prefix(&self, il: usize, kv: &mut Kv) {
+        if kv.device_prefix == 0 { return; }
+        debug_assert_eq!(kv.device_prefix, kv.packed_rows);
+        debug_assert_eq!(kv.k.len(), 0);
+        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let [k, v, idx] = self.ndev.as_ref().unwrap().packed_prefix(&d, il, kv.device_prefix, self.attn_dims())
+            .expect("prompt K/V readback");
+        (kv.k, kv.v, kv.idx) = (KvStore::F16(k), KvStore::F16(v), KvStore::F16(idx));
+        kv.device_prefix = 0;
+    }
+
+    fn restore_prefixes(&mut self) {
+        for il in 0..self.kv.len() {
+            if self.kv[il].device_prefix == 0 { continue; }
+            let mut kv = std::mem::take(&mut self.kv[il]);
+            self.restore_prefix(il, &mut kv);
+            self.kv[il] = kv;
+        }
+    }
+
     /// The host `kv` is current (rows `0..dev_rows` come back from the device).
     fn kv_to_host(&mut self) {
         if !self.kv_dev { return; }
@@ -861,7 +1039,7 @@ impl<'a> NemoModel<'a> {
         for il in 0..self.layers.len() {
             if nd.layers[il].kv.is_none() { continue; }
             let kv = &self.kv[il];
-            assert_eq!(kv.k.rows(self.cfg.head_dim), rows, "nemochonk: host K cache rows");
+            assert_eq!(kv.device_prefix + kv.k.rows(self.cfg.head_dim), rows, "nemochonk: host K cache rows");
             if kv.packed_rows == rows { continue; }
             let kf = kv.k.materialize(self.cfg.head_dim, self.kv8);
             let vf = kv.v.materialize(self.cfg.head_dim, self.kv8);
@@ -927,7 +1105,7 @@ impl<'a> NemoModel<'a> {
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         let x = curs.concat();
         let t0 = std::time::Instant::now();
-        let y = d.nemo_gdp_chunk(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, &x, curs.len(), cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER, cfg.eps, cfg.decay_min)
+        let y = d.nemo_gdp_chunk(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, &x, curs.len(), cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER, cfg.eps, cfg.decay_min, None)
             .expect("nemochonk: recurrent layer chunk on the GPU");
         CORE_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         y.chunks_exact(o.rows).map(|c| c.to_vec()).collect()
@@ -954,13 +1132,28 @@ impl<'a> NemoModel<'a> {
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
         let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if self.dumping() { usize::MAX } else { 1024 });
         // A long prefill can displace cold mapped experts. Fault them back in
-        // while the GPU processes the last chunks, keeping chunk boundaries intact.
+        // while the GPU processes the last chunks.
         if toks.len() >= 65536 && std::env::var_os("STRATA_NEMO_REWARM").is_some() {
-            let split = (toks.len() - 16384) / chunk.max(1) * chunk.max(1);
+            // Faster Radeon prompt chunks leave too little I/O time in the final 16k.
+            let gpu_prompt = std::env::var("STRATA_NEMO_PROMPT_GPU").as_deref() == Ok("1");
+            let lead = if gpu_prompt { 49152 } else { 16384 };
+            let mut toks = toks;
+            if chunk == 1024 && self.toks.is_empty() && gpu_prompt
+                && std::env::var("STRATA_NEMO_BALANCE").as_deref() == Ok("1") {
+                for n in balanced_prefix(toks.len()) {
+                    let (part, rest) = toks.split_at(n);
+                    self.prompt_part(part, false);
+                    crate::term::prefilled(n);
+                    toks = rest;
+                }
+            }
+            let split = (toks.len() - lead) / chunk.max(1) * chunk.max(1);
             for part in toks[..split].chunks(chunk.max(1)) {
-                self.forward(part, false);
+                self.prompt_part(part, false);
                 crate::term::prefilled(part.len());
             }
+            // Preserve chunk boundaries without faulting GPU-only pages back in.
+            if self.split.is_some() { return self.prefill_chunks(&toks[split..], chunk); }
             // Admission during decode can evict a previously resident pair.
             // Include its file backing as well, so those misses do not hit disk.
             let weights = self.host_experts(true);
@@ -977,12 +1170,26 @@ impl<'a> NemoModel<'a> {
         while done < toks.len() {
             let n = (toks.len() - done).min(chunk.max(1));
             let last = done + n == toks.len();
-            let out = self.forward(&toks[done..done + n], last);
+            let out = self.prompt_part(&toks[done..done + n], last);
             done += n;
             if last { return out; }
             crate::term::prefilled(n);
         }
         vec![]
+    }
+
+    // The regular progress line averages from the start of the request.
+    // Time each prompt chunk separately, including the final logits.
+    fn prompt_part(&mut self, toks: &[u32], last: bool) -> Vec<f32> {
+        if std::env::var_os("STRATA_NEMO_CHUNK_TIMINGS").is_none() {
+            return self.forward(toks, last);
+        }
+        let start = self.toks.len();
+        let now = std::time::Instant::now();
+        let result = self.forward(toks, last);
+        let elapsed = now.elapsed();
+        eprintln!("NEMO_PREFILL start={start} tokens={} ns={}", toks.len(), elapsed.as_nanos());
+        result
     }
 
     /// `STRATA_NEMO_CHECK_DEV=1`: each all-device decode token is also run on the host path from the same state, and
@@ -994,6 +1201,7 @@ impl<'a> NemoModel<'a> {
             if self.ndev.is_some() && p0 < self.cfg.n_ctx {
                 self.rec_to_host();
                 self.kv_to_host();
+                self.restore_prefixes();
                 let (rec, kv) = (self.rec.clone(), self.kv.clone());
                 self.force_host = true;
                 self.chk.clear();
@@ -1059,6 +1267,18 @@ impl<'a> NemoModel<'a> {
             let l = self.forward_dev(toks[0], want, p0, t0);
             return (l, vec![]);
         }
+        // A follow-up prompt can append to the existing binary16 rows.
+        // Leave the prefix on device and materialize it only for CPU fallback.
+        if self.kv_dev && self.dev_rows == p0 && p0 >= 2048 && gpu_chunk && !self.kv8
+            && self.draft.is_none() && std::env::var_os("STRATA_NEMO_HOST_HALF").is_some()
+            && std::env::var("STRATA_NEMO_TURNS").as_deref() == Ok("1") {
+            for (il, layer) in self.ndev.as_ref().unwrap().layers.iter().enumerate() {
+                if layer.kv.is_some() {
+                    self.kv[il] = Kv { device_prefix: p0, packed_rows: p0, ..Kv::new(false) };
+                }
+            }
+            self.kv_dev = false;
+        }
         self.kv_to_host();
         if gpu_gdp || gpu_chunk { self.rec_to_device(); } else { self.rec_to_host(); }
         // The embedding goes into all three streams.
@@ -1074,9 +1294,122 @@ impl<'a> NemoModel<'a> {
             emb.repeat(3)
         }).collect();
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
+        let mut streams: Option<super::dev::Prompt> = None;
+        let (prompt_start, prompt_end) = if gpu_chunk && fast() && self.device_moe && self.ndev.is_some()
+            && nt >= gpu_moe_min().max(5) && nt <= 1024 && n == 3072
+            && std::env::var("STRATA_NEMO_PROMPT_GPU").as_deref() == Ok("1")
+            && ["STRATA_NEMO_CHECK", "STRATA_NEMO_CHECK_GDP", "STRATA_NEMO_NOFUSE"].iter().all(|k| std::env::var_os(k).is_none()) {
+            // Start only after the last layer that would require staged weights
+            // or different buffer dimensions. GDP state cannot be replayed on failure.
+            let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+            // Keep the leading and trailing dense layers on their original
+            // path, including the host tanhf rounding in squared ReLU.
+            let end = self.layers.iter().rposition(|l| matches!(&l.ffn, Some((_, _, Ffn::Moe { .. })))).map_or(0, |i| i+1);
+            let start = self.layers[..end].iter().rposition(|l| {
+                let resident = |m: &Mat| d.part_of(m) == Some(0) && m.gpu != Some(crate::deepseek::mat::dev::STAGED);
+                let Some((_, _, ffn)) = &l.ffn else { return false };
+                let Ffn::Moe { gate_inp, lat_down, lat_up, up_sh, down_sh, .. } = ffn else { return true };
+                lat_down.rows > n || lat_up.rows != n || lat_up.cols != lat_down.rows
+                    || down_sh.rows != n || gate_inp.cols != n
+                    || [gate_inp, lat_down, lat_up, up_sh, down_sh].into_iter().any(|m| !resident(m))
+            }).map_or(0, |i| i+1);
+            (start, end)
+        } else { (0, 0) };
+        let lock = || crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         for il in 0..self.cfg.n_layer {
             let t1 = std::time::Instant::now();
             let l = &self.layers[il];
+            if il == prompt_end && let Some(p) = streams.take() {
+                p.download(&lock(), &mut xs, true).expect("prompt dense boundary");
+            }
+            if il == prompt_start && il < prompt_end {
+                streams = super::dev::Prompt::new(&lock(), n, &xs);
+                if std::env::var_os("STRATA_DS_PROF").is_some() { eprintln!("prompt streams {}", streams.is_some()); }
+            }
+            if let Some(p) = &mut streams {
+                let nd = self.ndev.as_ref().unwrap();
+                let cfg = &self.cfg;
+                p.inputs(&lock(), nd, il, cfg.eps).expect("prompt stream inputs");
+                match &l.mixer {
+                    Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } => {
+                        lock().nemo_gdp_chunk(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o,
+                            &[], nt, cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER, cfg.eps, cfg.decay_min,
+                            Some(p.mixer_io())).expect("prompt recurrent layer");
+                    }
+                    Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, q_norm, k_norm } => {
+                        let n_kv = p0+nt;
+                        let projected = if !self.kv8 && (cfg.n_head, cfg.head_dim, cfg.idx_heads, cfg.idx_dim, cfg.idx_top_k) == (16,256,4,128,2048)
+                            && n_kv <= 262144 && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
+                            && std::env::var_os("STRATA_NEMO_HOST_ATT_IO").is_none() {
+                            p.attention_project(&lock(), [q,k,v,idx_k,idx_w], o, n_kv)
+                        } else { None };
+                        if let Some(rows) = projected {
+                            let (kp, rest) = rows.split_at(nt*256);
+                            let (vp, ik) = rest.split_at(nt*256);
+                            let kv = &mut self.kv[il];
+                            Self::append_kv(kv, kp, vp, ik, k_norm, cfg, false, nt);
+                            let (kf, vf, iq) = if n_kv <= 2048 {
+                                (kv.k.materialize(256, false), kv.v.materialize(256, false), None)
+                            } else {
+                                let curs = p.index_input(&lock()).expect("prompt index input");
+                                let mut normed = vec![0.; curs.len()];
+                                normed.par_chunks_mut(n).zip(curs.par_chunks(n)).for_each(|(y,x)| {
+                                    layer_norm(x, &q_norm.0, &q_norm.1, cfg.norm_eps, y);
+                                });
+                                let projected = p.index_project(&lock(), idx_q, &normed).is_some();
+                                let iq = (!projected).then(|| matvec_rows(idx_q, &normed.chunks_exact(n).collect::<Vec<_>>()));
+                                let dims = self.attn_dims();
+                                let kv = &mut self.kv[il];
+                                let d = lock();
+                                match (&kv.k, &kv.v, &kv.idx) {
+                                    (KvStore::F16(k), KvStore::F16(v), KvStore::F16(i)) =>
+                                        if kv.device_prefix != 0 {
+                                            assert_eq!(kv.device_prefix, p0);
+                                            nd.append_half(&d, il, k, v, i, p0, dims)
+                                        } else {
+                                            nd.kv_up_half(&d, il, k, v, i, kv.packed_rows, dims)
+                                        },
+                                    (KvStore::F32(k), KvStore::F32(v), KvStore::F32(i)) =>
+                                        nd.kv_up(&d, il, k, v, i, kv.packed_rows, dims),
+                                    _ => unreachable!(),
+                                }.expect("prompt KV upload");
+                                kv.packed_rows = n_kv;
+                                // All prefix rows have just been uploaded as binary16.
+                                // Leave system RAM for the mapped expert weights.
+                                if matches!(kv.k, KvStore::F16(_)) && self.draft.is_none() {
+                                    kv.device_prefix = n_kv;
+                                    for store in [&mut kv.k, &mut kv.v, &mut kv.idx] {
+                                        if let KvStore::F16(buf) = store { buf.clear(); }
+                                    }
+                                }
+                                (vec![], vec![], iq)
+                            };
+                            p.attention_finish(&lock(), nd.layers[il].kv.as_ref().unwrap(), o, p0, &kf, &vf, iq.as_deref())
+                                .expect("prompt attention projection");
+                        } else {
+                            let curs = p.attention_input(&lock()).expect("prompt attention input");
+                            let mut kv = std::mem::take(&mut self.kv[il]);
+                            let upd = self.attention(il, &curs, p0, &mut kv);
+                            self.kv[il] = kv;
+                            p.attention_output(&lock(), &upd).expect("prompt attention output");
+                        }
+                    }
+                }
+                t_mix += t1.elapsed().as_secs_f64();
+                let t1 = std::time::Instant::now();
+                p.after_mixer(&lock(), nd, il, cfg.eps).expect("prompt mixer residual");
+                match &l.ffn {
+                    Some((_, _, Ffn::Moe { gate_inp, lat_down, up_sh, down_sh, .. })) => {
+                        let pair = p.project(&lock(), [gate_inp, lat_down, up_sh, down_sh], RELU_CLAMP)
+                            .expect("prompt router and shared expert");
+                        self.moe(il, &[], &[], Some(pair), Some(p));
+                    }
+                    Some((_, _, Ffn::Dense { .. })) => unreachable!(),
+                    None => {}
+                }
+                t_ffn += t1.elapsed().as_secs_f64();
+                continue;
+            }
             let curs = self.read(&xs, &l.hc_attn.read, &l.attn_norm);
             // The router reads the streams as they are before the mixer, with its own weights.
             let routed = match &l.ffn { Some((_, _, Ffn::Moe { read_route, pre_norm, .. })) => Some(self.read(&xs, read_route, pre_norm)), _ => None };
@@ -1109,7 +1442,7 @@ impl<'a> NemoModel<'a> {
                 let curs = self.read(&xs, &h.read, norm);
                 let upd = match ffn {
                     Ffn::Dense { up, down } => self.dense(up, down, &curs),
-                    Ffn::Moe { .. } => self.moe(il, &curs, routed.as_ref().unwrap(), None),
+                    Ffn::Moe { .. } => self.moe(il, &curs, routed.as_ref().unwrap(), None, None),
                 };
                 if dump { self.tr("dbg_ffn_out", il as i32, &upd.concat()); }
                 self.write(&mut xs, h, &upd);
@@ -1117,6 +1450,10 @@ impl<'a> NemoModel<'a> {
             t_ffn += t1.elapsed().as_secs_f64();
             if dump { self.tr("l_out", il as i32, &self.streams_ref_layout(&xs)); }
             if self.force_host { self.chk.push(xs[0].clone()); }
+        }
+        if let Some(p) = streams {
+            if want { p.download(&lock(), &mut xs, want_all).expect("prompt stream readback"); }
+            else { lock().parts[0].be.sync().expect("prompt completion"); }
         }
         let mut logits = vec![];
         let mut hiddens: Vec<Vec<f32>> = vec![];
@@ -1201,12 +1538,12 @@ impl<'a> NemoModel<'a> {
             }
             let t1 = std::time::Instant::now();
             if let Some(pair) = projected {
-                self.moe(il, &[], &[], Some(pair));
+                self.moe(il, &[], &[], Some(pair), None);
             } else if let (Some((_, _, ffn)), Some((curs, routed))) = (&l.ffn, fin) {
                 let curs = vec![curs];
                 let upd = match ffn {
                     Ffn::Dense { up, down } => self.dense(up, down, &curs),
-                    Ffn::Moe { .. } => self.moe(il, &curs, &[routed.unwrap()], None),
+                    Ffn::Moe { .. } => self.moe(il, &curs, &[routed.unwrap()], None, None),
                 };
                 nd.ffn_out(&lock(), il, &upd[0]).expect("nemochonk: FFN output");
             }
@@ -1342,9 +1679,27 @@ impl<'a> NemoModel<'a> {
         y.chunks_exact(o.rows).map(|c| c.to_vec()).collect()
     }
 
+    fn append_kv(kv: &mut Kv, kp: &[f32], vp: &[f32], ik: &[f32], k_norm: &(Vec<f32>, Vec<f32>), cfg: &NemoConfig, kv8: bool, nt: usize) {
+        let (hd, id) = (cfg.head_dim, cfg.idx_dim);
+        if nt > 1 && !kv8 && k_norm.0.len() == id
+            && let (KvStore::F16(k), KvStore::F16(v), KvStore::F16(idx)) = (&mut kv.k, &mut kv.v, &mut kv.idx) {
+            pack_prompt_kv(k, v, idx, &kp[..nt*hd], &vp[..nt*hd], &ik[..nt*id], k_norm, cfg.norm_eps);
+            return;
+        }
+        let mut nk = vec![0f32; id];
+        for t in 0..nt {
+            layer_norm(&ik[t * id..(t + 1) * id], &k_norm.0, &k_norm.1, cfg.norm_eps, &mut nk);
+            let (nk16, k16, v16) = (round_f16(&nk).collect::<Vec<f32>>(), round_f16(&kp[t * hd..(t + 1) * hd]).collect::<Vec<f32>>(), round_f16(&vp[t * hd..(t + 1) * hd]).collect::<Vec<f32>>());
+            kv.idx.push_row(&nk16, kv8);
+            kv.k.push_row(&k16, kv8);
+            kv.v.push_row(&v16, kv8);
+        }
+    }
+
     /// Attention layer: one K/V head, no positions, over the keys the indexer picks (all of them while the context is
     /// no longer than `top_k`).
     fn attention(&self, il: usize, curs: &[Vec<f32>], p0: usize, kv: &mut Kv) -> Vec<Vec<f32>> {
+        self.restore_prefix(il, kv);
         let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, q_norm, k_norm } = &self.layers[il].mixer else { unreachable!() };
         let cfg = &self.cfg;
         let (nh, hd, nt) = (cfg.n_head, cfg.head_dim, curs.len());
@@ -1352,14 +1707,7 @@ impl<'a> NemoModel<'a> {
         let xs = rows_of(curs);
         let mut p = proj(&[q, k, v, idx_k], &xs).into_iter();
         let (qp, kp, vp, ik) = (p.next().unwrap(), p.next().unwrap(), p.next().unwrap(), p.next().unwrap());
-        let mut nk = vec![0f32; id];
-        for t in 0..nt {
-            layer_norm(&ik[t * id..(t + 1) * id], &k_norm.0, &k_norm.1, cfg.norm_eps, &mut nk);
-            let (nk16, k16, v16) = (round_f16(&nk).collect::<Vec<f32>>(), round_f16(&kp[t * hd..(t + 1) * hd]).collect::<Vec<f32>>(), round_f16(&vp[t * hd..(t + 1) * hd]).collect::<Vec<f32>>());
-            kv.idx.push_row(&nk16, self.kv8);
-            kv.k.push_row(&k16, self.kv8);
-            kv.v.push_row(&v16, self.kv8);
-        }
+        Self::append_kv(kv, &kp, &vp, &ik, k_norm, cfg, self.kv8, nt);
         // The indexer is skipped while no query can see more than `top_k` keys.
         let n_kv = p0 + nt;
         let sel_on = n_kv > cfg.idx_top_k;
@@ -1523,8 +1871,14 @@ impl<'a> NemoModel<'a> {
         if let Some(h) = &self.hadamard { x.par_chunks_mut(width).for_each(|r| h.rotate(r)); }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn take_vision(&mut self) -> Option<crate::vision::VisionProjector> { self.vision.take() }
     pub fn set_vision(&mut self, v: Option<crate::vision::VisionProjector>) { self.vision = v; }
     pub fn vision(&self) -> Option<&crate::vision::VisionProjector> { self.vision.as_ref() }
+    pub(super) fn image_prefix_matches(&self, next: &std::collections::BTreeMap<usize, Vec<f32>>, n: usize) -> bool {
+        self.image_embeds.range(..n).eq(next.range(..n))
+    }
+
     pub(super) fn has_image_embeds(&self) -> bool { !self.image_embeds.is_empty() }
     pub fn set_image_embeds(&mut self, m: std::collections::BTreeMap<usize, Vec<f32>>) { self.image_embeds = m; }
 
@@ -1562,7 +1916,8 @@ impl<'a> NemoModel<'a> {
         let (ne, nl, nt, k) = (cfg.n_expert, cfg.latent, sels.len(), cfg.n_used);
         let speed = fast() && self.device_moe;
         let cpumin: usize = std::env::var("STRATA_NEMO_CPUMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(if speed { 4 } else { 24 });
-        let exs: Vec<(usize, &Vec<(usize, usize)>, Mat, Mat)> = by_e.iter().map(|(&e, uses)| {
+        let swap = self.split.as_ref().map(|(_, b)| b.lock().unwrap());
+        let mut exs: Vec<(usize, &Vec<(usize, usize)>, Mat, Mat)> = by_e.iter().map(|(&e, uses)| {
             // Reserve cache space for hot experts across the model. Otherwise the
             // first few layers can fill it with experts used only once in the prompt.
             if speed && uses.len() <= cpumin {
@@ -1579,6 +1934,12 @@ impl<'a> NemoModel<'a> {
             let both = up.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED) && down.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED);
             if both { (e, uses, up, down) } else { (e, uses, up_exps.expert_host(e, ne).staged(), down_exps.expert_host(e, ne).staged()) }
         }).collect();
+        if let Some(b) = swap.as_deref() {
+            for x in &mut exs {
+                x.2 = b.resolve(x.2);
+                x.3 = b.resolve(x.3);
+            }
+        }
         let resident = exs.iter().filter(|x| x.2.gpu != Some(crate::deepseek::mat::dev::STAGED)).count();
         HITS[0].fetch_add(resident as u64, std::sync::atomic::Ordering::Relaxed);
         HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1631,7 +1992,7 @@ impl<'a> NemoModel<'a> {
                             let mut want = vec![0f32; nt * nl];
                             for x in g {
                                 let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
-                                let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
+                                let (up, down) = (Mat { gpu: None, ..x.2 }, Mat { gpu: None, ..x.3 });
                                 let mut h = matvec_rows(&up, &xs);
                                 h.iter_mut().for_each(|v| *v = relu_sqr(*v));
                                 self.rot_expert_in(&mut h, up.rows);
@@ -1647,7 +2008,7 @@ impl<'a> NemoModel<'a> {
                     None => {
                         let outs: Vec<Vec<f32>> = g.par_iter().map(|x| {
                             let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
-                            let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
+                            let (up, down) = (Mat { gpu: None, ..x.2 }, Mat { gpu: None, ..x.3 });
                             let mut y = matvec_rows(&up, &xs);
                             y.iter_mut().for_each(|v| *v = relu_sqr(*v));
                             self.rot_expert_in(&mut y, up.rows);
@@ -1666,7 +2027,7 @@ impl<'a> NemoModel<'a> {
             let t = std::time::Instant::now();
             let r: Vec<Vec<f32>> = cpu_exs.par_iter().map(|x| {
                 let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
-                let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
+                let (up, down) = (Mat { gpu: None, ..x.2 }, Mat { gpu: None, ..x.3 });
                 let mut y = matvec_rows(&up, &xs);
                 y.iter_mut().for_each(|v| *v = relu_sqr(*v));
                 self.rot_expert_in(&mut y, up.rows);
@@ -1696,11 +2057,11 @@ impl<'a> NemoModel<'a> {
     }
 
     /// Latent MoE: routing on `routed`, experts on its 768-wide projection, the shared expert on `curs`.
-    fn moe(&self, il: usize, curs: &[Vec<f32>], routed: &[Vec<f32>], projected: Option<(Vec<f32>, Vec<f32>)>) -> Vec<Vec<f32>> {
+    fn moe(&self, il: usize, curs: &[Vec<f32>], routed: &[Vec<f32>], projected: Option<(Vec<f32>, Vec<f32>)>, prompt: Option<&super::dev::Prompt>) -> Vec<Vec<f32>> {
         let Some((_, _, Ffn::Moe { gate_inp, bias, lat_down, up_exps, down_exps, up_sh, down_sh, .. })) = &self.layers[il].ffn else { unreachable!() };
         let cfg = &self.cfg;
         let device_io = projected.is_some();
-        let (ne, nl, nt) = (cfg.n_expert, cfg.latent, if device_io { 1 } else { curs.len() });
+        let (ne, nl, nt) = (cfg.n_expert, cfg.latent, if device_io { prompt.map_or(1, |p| p.nt) } else { curs.len() });
         let rs = rows_of(routed);
         // The router, the latent projection and the shared expert's up read inputs that are all ready: one round trip.
         let t_m = std::time::Instant::now();
@@ -1708,7 +2069,7 @@ impl<'a> NemoModel<'a> {
         // One token (decode, no dump): the shared expert's down joins the same round trip, so the grouped expert call below
         // is the only other one. A prompt chunk (no dump) does the same for the whole chunk (`nemo_moe_chunk_in`).
         // `STRATA_NEMO_NOFUSE=1` keeps the separate trips.
-        let flat = |v: &[Vec<f32>]| v.iter().flat_map(|r| r.iter().copied()).collect::<Vec<f32>>();
+        let flat = |v: &[Vec<f32>]| v.concat();
         let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if let Some((lg, la)) = projected {
             Some((lg, la, vec![]))
         } else if self.device_moe && !self.dumping() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none() {
@@ -1717,7 +2078,7 @@ impl<'a> NemoModel<'a> {
                 dev().and_then(|d| d.nemo_moe_in(gate_inp, lat_down, up_sh, down_sh, &routed[0], &curs[0], RELU_CLAMP))
             } else if nt > 1 {
                 let (xr, xc) = (flat(routed), flat(curs));
-                dev().and_then(|d| d.nemo_moe_chunk_in(gate_inp, lat_down, up_sh, down_sh, &xr, &xc, nt, RELU_CLAMP))
+                dev().and_then(|d| d.nemo_moe_chunk_in(gate_inp, lat_down, up_sh, down_sh, &xr, &xc, nt, RELU_CLAMP, None))
             } else { None }
         } else { None };
         let (logits, mut lat, sh_act, pre_shared) = match fused {
@@ -1785,15 +2146,27 @@ impl<'a> NemoModel<'a> {
             HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             // The cache follows what the text routes to: the most used of the experts that missed may take the slots of
             // a less used resident one (`Dev::admit`, one expert a layer at most). `STRATA_NEMO_NOADMIT=1` turns it off.
+            let mut swap = self.split.as_ref().map(|(_, b)| b.lock().unwrap());
             if std::env::var_os("STRATA_NEMO_NOADMIT").is_none() && let Some(d) = crate::deepseek::mat::dev::get() {
                 let mut d = d.lock().unwrap();
                 let mat = |m: Mat<'a>| (m.data, m.ty, m.rows, m.cols, m.scale);
                 let miss: Vec<usize> = (0..exs.len()).filter(|&i| !resident(&exs[i])).collect();
                 let cands: Vec<_> = miss.iter().map(|&i| [mat(exs[i].2), mat(exs[i].3)]).collect();
-                if let Some(c) = d.admit(&cands) {
+                if let Some(c) = d.admit_backed(&cands, swap.as_deref_mut()) {
                     let x = &mut exs[miss[c]];
                     for m in [&mut x.2, &mut x.3] { m.gpu = d.ex.get(&(m.data.as_ptr() as usize)).map(|&p| d.exs[p].0); }
+                    #[cfg(target_os = "linux")]
+                    if let (Some((g, _)), Some(b)) = (&self.split, swap.as_deref_mut()) {
+                        b.release(g, x.2.data, x.3.data).expect("release uploaded expert");
+                    }
                     ADMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let mut exs = exs;
+            if let Some(b) = swap.as_deref() {
+                for x in &mut exs {
+                    x.2 = b.resolve(x.2);
+                    x.3 = b.resolve(x.3);
                 }
             }
             let gather = |uses: &Vec<(usize, usize)>| -> Vec<f32> { uses.iter().flat_map(|&(t, _)| lat[t * nl..(t + 1) * nl].iter().copied()).collect() };
@@ -1859,7 +2232,7 @@ impl<'a> NemoModel<'a> {
                     a.sort_by_key(|x| x.0);
                     for &(k, d) in a.iter() { let w = sels[t][k].1; for j in 0..nl { sums[t][j] += w * d[j]; } }
                 }
-                return self.moe_finish(il, sums, shared, nt, device_io);
+                return self.moe_finish(il, sums, shared, nt, device_io, prompt);
             }
             // The shared expert's down rides in the round trip of the routed downs.
             let gpu_side = || -> (Vec<Vec<f32>>, Vec<f32>) {
@@ -1913,15 +2286,15 @@ impl<'a> NemoModel<'a> {
         }).collect();
         (sums, shared)
         };
-        self.moe_finish(il, sums, shared, nt, device_io)
+        self.moe_finish(il, sums, shared, nt, device_io, prompt)
     }
 
     /// The latent sums of a MoE layer: normed, projected back up, and the shared expert's rows added.
-    fn moe_finish(&self, il: usize, sums: Vec<Vec<f32>>, shared: Vec<f32>, nt: usize, device_io: bool) -> Vec<Vec<f32>> {
+    fn moe_finish(&self, il: usize, sums: Vec<Vec<f32>>, shared: Vec<f32>, nt: usize, device_io: bool, prompt: Option<&super::dev::Prompt>) -> Vec<Vec<f32>> {
         let Some((_, _, Ffn::Moe { lat_up, routed_norm, down_sh, .. })) = &self.layers[il].ffn else { unreachable!() };
         let (cfg, nl) = (&self.cfg, self.cfg.latent);
         debug_assert_eq!(sums.len(), nt);
-        let mut latent: Vec<Vec<f32>> = sums.iter().map(|sum| {
+        let mut latent: Vec<Vec<f32>> = sums.par_iter().map(|sum| {
             let mut out = vec![0f32; nl];
             rms_norm_w(sum, routed_norm, cfg.eps, &mut out);
             out
@@ -1929,19 +2302,84 @@ impl<'a> NemoModel<'a> {
         let t_m = std::time::Instant::now();
         if device_io {
             let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+            if let Some(p) = prompt {
+                p.finish(&d, self.ndev.as_ref().unwrap(), il, lat_up, &latent).expect("NemoChonk prompt output");
+                return vec![];
+            }
             self.ndev.as_ref().unwrap().moe_write(&d, il, lat_up, &latent[0]).expect("NemoChonk device MoE output");
             return vec![];
         }
         let up = matvec_rows(lat_up, &rows_of(&latent));
         M_UP_NS.fetch_add(t_m.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         latent.clear();
-        up.chunks_exact(lat_up.rows).zip(shared.chunks_exact(down_sh.rows)).map(|(u, s)| u.iter().zip(s).map(|(a, b)| a + b).collect()).collect()
+        up.par_chunks_exact(lat_up.rows).zip(shared.par_chunks_exact(down_sh.rows)).map(|(u, s)| u.iter().zip(s).map(|(a, b)| a + b).collect()).collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nemo_balanced_prefix_preserves_all_rows() {
+        for base in [65536, 261120] {
+            for tail in 0..1024 {
+                let len = base + tail;
+                let prefix: Vec<_> = balanced_prefix(len).collect();
+                assert_eq!(prefix.is_empty(), tail == 0);
+                if tail != 0 { assert_eq!(prefix[..2], [1024, 1024]); }
+                assert!(prefix.iter().all(|n| (896..=1024).contains(n)));
+                let rest = len - prefix.iter().sum::<usize>();
+                assert!(rest >= 49152);
+                assert_eq!(rest % 1024, 0);
+                assert_eq!(prefix.len() + rest / 1024, len.div_ceil(1024));
+            }
+        }
+    }
+
+    #[test]
+    fn nemo_prompt_kv_matches_rounded_rows() {
+        let n = 257;
+        let x: Vec<_> = (0..n*256).map(|i| (i as f32 * 0.031).sin()).collect();
+        let y: Vec<_> = x.iter().map(|v| v * 0.00001).collect();
+        let norm = (x[..128].to_vec(), x[128..256].to_vec());
+        let (mut k, mut v, mut idx) = (vec![42], vec![43], vec![44]);
+        let packed = |s: &[f32]| round_f16(s).map(|x| f16::from_f32(x).to_bits()).collect::<Vec<_>>();
+        let mut expected = vec![44];
+        for row in x[..n*128].chunks_exact(128) {
+            let mut tmp = [0.; 128];
+            layer_norm(row, &norm.0, &norm.1, 1e-5, &mut tmp);
+            expected.extend(packed(&tmp));
+        }
+        pack_prompt_kv(&mut k, &mut v, &mut idx, &x, &y, &x[..n*128], &norm, 1e-5);
+        assert_eq!((k[0], v[0]), (42,43));
+        assert_eq!(k[1..], packed(&x));
+        assert_eq!(v[1..], packed(&y));
+        assert_eq!(idx, expected);
+    }
+
+    #[test]
+    fn nemo_host_half_preserves_rounded_rows() {
+        let mut packed = KvStore::F16(vec![]);
+        let mut original = KvStore::F32(vec![]);
+        let row: Vec<_> = (0..=u16::MAX).map(f16::from_bits)
+            .filter(|x| x.is_finite()).map(f16::to_f32).collect();
+        for kv in [&mut packed, &mut original] {
+            kv.push_row(&row, false);
+            kv.push_row(&row, false);
+            assert_eq!(kv.rows(row.len()), 2);
+            kv.truncate(row.len());
+            assert_eq!(kv.rows(row.len()), 1);
+            let restored = kv.materialize(row.len(), false);
+            assert!(restored.iter().map(|x| x.to_bits()).eq(row.iter().map(|x| x.to_bits())));
+        }
+        let q = vec![0.125; 256];
+        assert_eq!(packed.dot(7, 256, false, &q), original.dot(7, 256, false, &q));
+        let (mut a, mut b) = (q.clone(), q);
+        packed.axpy(10, 256, false, 0.75, &mut a);
+        original.axpy(10, 256, false, 0.75, &mut b);
+        assert_eq!(a, b);
+    }
 
     #[test]
     fn packed_scores_match_scalar_attention_and_indexer() {

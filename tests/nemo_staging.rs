@@ -20,7 +20,7 @@ fn nemo_staged_experts_overwrite_reused_scratch() {
     for nt in [33, 3, 65, 1] {
         let x: Vec<_> = (0..nt * N).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
         let pairs = [0, 1].map(|j| (0..nt).map(|t| (t, j, 0.5)).collect());
-        let y = mat::relu2_chunk(&ms[..2], &ms[1..], &pairs, &x, 2, 16.0).expect("GPU expert call");
+        let y = mat::relu2_chunk(&ms[..2], &ms[1..], &pairs, &x, 2, 16.0, None).expect("GPU expert call");
         assert_eq!(y.len(), x.len());
         // The second GEMM reads the squared activations as f16 operands.
         let gemv = nt == 1 && std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1");

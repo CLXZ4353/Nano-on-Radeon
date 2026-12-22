@@ -1,0 +1,34 @@
+#version 460
+layout(local_size_x = 128) in;
+#include "common.glsl"
+// Each wave owns one 128-element Gyro block. Preserve the seven
+// butterfly stages in order, keeping the transformed values in registers.
+layout(push_constant) uniform P { F32 x; F32 signs; uint n; float scale; float lim; } p;
+void main() {
+    uint col = (gl_WorkGroupID.x * 4 + WARP) * 128 + LANE;
+    if (col >= p.n) return;
+    uint row = gl_WorkGroupID.y * p.n;
+    float a[4];
+    [[unroll]] for (uint r = 0; r < 4; ++r) {
+        uint c = col + r*32;
+        float x = p.x.v[row+c];
+        if (p.lim > 0.0) x = p.lim * tanh(x / p.lim);
+        x = max(x, 0.0);
+        a[r] = (x*x) * p.signs.v[c];
+    }
+    [[unroll]] for (uint step = 1; step < 32; step <<= 1) {
+        [[unroll]] for (uint r = 0; r < 4; ++r) {
+            float other = subgroupShuffleXor(a[r], step);
+            a[r] = (LANE & step) == 0 ? a[r] + other : other - a[r];
+        }
+    }
+    [[unroll]] for (uint r = 0; r < 4; r += 2) {
+        float x = a[r], y = a[r+1];
+        a[r] = x + y;
+        a[r+1] = x - y;
+    }
+    [[unroll]] for (uint r = 0; r < 2; ++r) {
+        p.x.v[row + col + r*32] = (a[r] + a[r+2]) * p.scale;
+        p.x.v[row + col + r*32 + 64] = (a[r] - a[r+2]) * p.scale;
+    }
+}

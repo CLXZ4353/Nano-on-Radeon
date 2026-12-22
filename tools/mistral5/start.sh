@@ -2,8 +2,18 @@
 # Mistral Nano 5 Gyro-M-Fast, Vulkan RX 7800 XT.
 set -euo pipefail
 ROOT="$HOME/rustingstrata-fix"
+export NEMO_DIR="${NEMO_DIR:-$HOME/Desktop/mistral5/ddb3861}"
+# Preserve FP16 KV. Split residency requires extra private RAM at load time.
+export STRATA_NEMO_TURNS="${STRATA_NEMO_TURNS:-1}"
+export STRATA_NEMO_SPLIT="${STRATA_NEMO_SPLIT:-1}"
+if [[ "$STRATA_NEMO_SPLIT" == 1 ]]; then
+  export STRATA_NEMO_RAM=1 MESA_SHADER_CACHE_DISABLE=true
+fi
 PORT=${PORT:-1234}
 [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || exit 2
+for file in NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf mmproj-Nano-95B-A7B-F16.gguf; do
+  [[ -r "$NEMO_DIR/$file" ]] || { echo "File mancante: $NEMO_DIR/$file" >&2; exit 1; }
+done
 export NEMO_ADDR=127.0.0.1:$PORT
 url=http://$NEMO_ADDR
 log="$HOME/.local/state/mistral5/server-$PORT.log"

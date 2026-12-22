@@ -33,11 +33,35 @@ const uint BM = 128, XM = SM == 1 ? 32 : SM == 2 ? 64 : BM;
 const uint KS = T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 || T == 6 || T == 7 || T == 8 || T == 12 || T == 13 || T == 16 || T == 19 || T == 18 || T == 21 || T == 23 ? 32 : 16;
 // Rows in words. On NVIDIA (COOP_K 32), KS = 16 pads each 16 weights with 16 zeros (PW = 36).
 // On RDNA 3/3.5 (COOP_K 16), 16x16x16 coopmat consumes KS = 16 directly without padding (PW = 20).
-const uint PX = 20, PW = (COOP != 0 && COOP_K == 16) || KS == 32 ? 20 : 36;
+// The large K16 Q4_K and Q6_K tiles read 16 bytes per row at
+// a time. Store these strips consecutively in LDS with a 16-byte stride.
+#if COOP_K == 16 && !SM
+const bool STRIPS = T == 12 || T == 14;
+#define X_PITCH (STRIPS ? 16 : 20)
+#define X_PAIR_SUM (KS == 32 && !STRIPS)
+#define X_LOAD(b,r,k) x_offset(b, bm + 16 * r, k), STRIPS ? 4u : PX
+#else
+#define X_PITCH 20
+#define X_PAIR_SUM (KS == 32)
+#define X_LOAD(b,r,k) (b * XM + bm + 16 * r) * PX + k, PX
+#endif
+const uint PX = X_PITCH, PW = (COOP != 0 && COOP_K == 16) || KS == 32 ? 20 : 36;
 const uint WS = PW == 20 ? 4 : 8;
 // X and W are double buffered: step kb + 1 is stored while step kb's products run, so one barrier per step.
 shared uint xq[2 * XM * PX], wq[2 * 64 * PW];
+// The large K=16 cooperative tile reads a single scale for adjacent
+// rows. Store those rows together to avoid striding across LDS banks.
+#if COOP_K == 16 && !SM
+shared float xd[2][2][XM], xsum[2][4][XM], wsc[2][4][64], wmn[2][4][64];
+#define SCALE_AT(buf,b,r,k) buf[b][k][r]
+#else
 shared float xd[2][XM][2], xsum[2][XM][4], wsc[2][64][4], wmn[2][64][4];
+#define SCALE_AT(buf,b,r,k) buf[b][r][k]
+#endif
+#define XD(b,r,k) SCALE_AT(xd,b,r,k)
+#define XSUM(b,r,k) SCALE_AT(xsum,b,r,k)
+#define WSC(b,r,k) SCALE_AT(wsc,b,r,k)
+#define WMN(b,r,k) SCALE_AT(wmn,b,r,k)
 // The int32 sums start at I2F_BIAS, so a sum c is held as I2F_BIAS + c: for |c| < 2^22 its float is then the
 // bits minus 2^23 + 2^22, without the quarter-rate I2F (i2f_small in kernels.cu).
 const int I2F_BIAS = 0x4B400000;
@@ -67,10 +91,30 @@ void ldw(U8 wt, uint wr, uint wi, bool wok, uint n0, uint kb, out uvec4 wv, out 
 void ldx(uint xr, uint xh, bool xok, uint xo, uint cols, uint kb, uint b) {
     uvec4 xv[2];
     [[unroll]] for (uint j = 0; j < 2; j++) xv[j] = xok ? UV4(uint64_t(p.x)).v[(xo + kb * 16 + xh * 8) / 4 + j] : uvec4(0);
-    uint o = (b * XM + xr) * PX;
-    [[unroll]] for (uint j = 0; j < 8; j++) xq[o + xh * 8 + j] = xv[j / 4][j % 4];
-    if (xh == 0) { vec2 d = xok ? uintBitsToFloat(UV2(uint64_t(p.x)).v[(xo + cols / 4) / 2 + kb]) : vec2(0.0); xd[b][xr][0] = d.x; xd[b][xr][1] = d.y; }
-    else { vec4 sm = xok ? uintBitsToFloat(UV4(uint64_t(p.x)).v[(xo + cols / 4 + cols / 32) / 4 + kb]) : vec4(0.0); for (uint j = 0; j < 4; j++) xsum[b][xr][j] = sm[j]; }
+#if COOP_K == 16 && !SM
+    if (STRIPS) {
+        [[unroll]] for (uint j = 0; j < 8; j++)
+            xq[b * XM * PX + ((xh * 2 + j / 4) * XM + xr) * 4 + j % 4] = xv[j / 4][j % 4];
+    } else
+#endif
+    {
+        uint o = (b * XM + xr) * PX;
+        [[unroll]] for (uint j = 0; j < 8; j++) xq[o + xh * 8 + j] = xv[j / 4][j % 4];
+    }
+    if (xh == 0) { vec2 d = xok ? uintBitsToFloat(UV2(uint64_t(p.x)).v[(xo + cols / 4) / 2 + kb]) : vec2(0.0); XD(b, xr, 0) = d.x; XD(b, xr, 1) = d.y; }
+    else {
+        vec4 sm = xok ? uintBitsToFloat(UV4(uint64_t(p.x)).v[(xo + cols / 4 + cols / 32) / 4 + kb]) : vec4(0.0);
+#if COOP_K == 16 && !SM
+        // Merge 16-element partial sums once per input row for Q4_K.
+        if (STRIPS && KS == 32) {
+            XSUM(b, xr, 0) = sm.x + sm.y;
+            XSUM(b, xr, 1) = sm.z + sm.w;
+        } else
+#endif
+        {
+            for (uint j = 0; j < 4; j++) XSUM(b, xr, j) = sm[j];
+        }
+    }
 }
 #if COOP
 #define IACC coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
@@ -81,6 +125,12 @@ void ldx(uint xr, uint xh, bool xok, uint xo, uint cols, uint kb, uint b) {
 #define NE 8
 #define RI(i) (g + 8 * ((i) >> 2))
 #define CI(i) (2 * t + ((i) & 1) + 8 * (((i) >> 1) & 1))
+#endif
+
+#if COOP_K == 16 && !SM
+uint x_offset(uint buf, uint row, uint word) {
+    return buf * XM * PX + (STRIPS ? word * XM + row * 4 : row * PX + word);
+}
 #endif
 
 void main() {
@@ -116,9 +166,15 @@ void main() {
     IACC ri, ci;
     coopMatLoad(ri, xq, IX, 16, gl_CooperativeMatrixLayoutRowMajor);
     coopMatLoad(ci, xq, IX + 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+#if COOP_K == 16 && !SM
+    // Use the cooperative matrix's actual element coordinates directly.
+    // Avoid compiling the NVIDIA-specific scale path into this kernel.
+    const bool nv = false;
+#else
     bool nv = ri.length() == 8;
     [[unroll]] for (uint i = 0; i < ri.length(); i++) nv = nv && ri[i] == g + 8 * (i >> 2) && ci[i] == 2 * t + (i & 1) + 8 * ((i >> 1) & 1);
     nv = subgroupAll(nv);
+#endif
 #else
     const bool nv = true;
 #endif
@@ -144,7 +200,7 @@ void main() {
     ldw(wt, wr, wi, wok, n0, k0, wv, d, m);
     if (xr < XM) ldx(xr, xh, xok, xo, cols, k0, 0);
     [[unroll]] for (uint j = 0; j < 4; j++) wq[wr * PW + wi * WS + j] = wv[j];
-    wsc[0][wr][wi] = d; wmn[0][wr][wi] = m;
+    WSC(0, wr, wi) = d; WMN(0, wr, wi) = m;
     for (uint kb = k0; kb < k1; kb++) {
         uint xb = (kb - k0) & 1;
         barrier();
@@ -158,10 +214,10 @@ void main() {
             coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0[2], a1[2];
             coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0[2], b1[2];
             [[unroll]] for (uint i = 0; i < 2; i++) if (!sm || i == 0 || SM == 2) {
-                if (!sm || i == 0) coopMatLoad(a0[i], xq, (xb * XM + bm + 16 * i) * PX + h * (KS / 4), PX, gl_CooperativeMatrixLayoutRowMajor);
+                if (!sm || i == 0) coopMatLoad(a0[i], xq, X_LOAD(xb, i, h * (KS / 4)), gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(b0[i], wq, (xb * 64 + bn + 16 * i) * PW + h * (KS / 4), PW, gl_CooperativeMatrixLayoutColumnMajor);
                 if (KS == 32) {
-                    if (!sm || i == 0) coopMatLoad(a1[i], xq, (xb * XM + bm + 16 * i) * PX + h * 8 + 4, PX, gl_CooperativeMatrixLayoutRowMajor);
+                    if (!sm || i == 0) coopMatLoad(a1[i], xq, X_LOAD(xb, i, h * 8 + 4), gl_CooperativeMatrixLayoutRowMajor);
                     coopMatLoad(b1[i], wq, (xb * 64 + bn + 16 * i) * PW + h * 8 + 4, PW, gl_CooperativeMatrixLayoutColumnMajor);
                 }
             }
@@ -180,14 +236,14 @@ void main() {
                 [[unroll]] for (uint mt = 0; mt < 2; mt++) if (!sm || mt == 0)
                     [[unroll]] for (uint e = 0; e < 2; e++) {
                         uint r = bm + 16 * mt + g + 8 * e;
-                        da[mt][e] = xd[xb][r][h * KS / 32];
-                        if (MIN) sa[mt][e] = KS == 32 ? xsum[xb][r][2 * h] + xsum[xb][r][2 * h + 1] : xsum[xb][r][h];
+                        da[mt][e] = XD(xb, r, h * KS / 32);
+                        if (MIN) sa[mt][e] = X_PAIR_SUM ? XSUM(xb, r, 2 * h) + XSUM(xb, r, 2 * h + 1) : XSUM(xb, r, h);
                     }
                 [[unroll]] for (uint nt = 0; nt < 2; nt++)
                     [[unroll]] for (uint e = 0; e < 4; e++) {
                         uint n = bn + 16 * nt + 2 * t + (e & 1) + 8 * (e >> 1);
-                        db[nt][e] = wsc[xb][n][h * KS / 16];
-                        if (MIN) mb[nt][e] = wmn[xb][n][h * KS / 16];
+                        db[nt][e] = WSC(xb, n, h * KS / 16);
+                        if (MIN) mb[nt][e] = WMN(xb, n, h * KS / 16);
                     }
             }
             [[unroll]] for (uint mt = 0; mt < 2; mt++)
@@ -220,8 +276,8 @@ void main() {
                     else {
                         [[unroll]] for (uint i = 0; i < c.length(); i++) {
                             uint r = bm + 16 * mt + ri[i], n = bn + 16 * nt + ci[i];
-                            float s = KS == 32 ? xsum[xb][r][2 * h] + xsum[xb][r][2 * h + 1] : xsum[xb][r][h];
-                            scale_add(acc[mt][nt][i], c[i], xd[xb][r][h * KS / 32], wsc[xb][n][h * KS / 16], s, wmn[xb][n][h * KS / 16]);
+                            float s = X_PAIR_SUM ? XSUM(xb, r, 2 * h) + XSUM(xb, r, 2 * h + 1) : XSUM(xb, r, h);
+                            scale_add(acc[mt][nt][i], c[i], XD(xb, r, h * KS / 32), WSC(xb, n, h * KS / 16), s, WMN(xb, n, h * KS / 16));
                         }
                     }
 #endif
@@ -229,7 +285,7 @@ void main() {
         }
         if (kb + 1 < k1) {
             [[unroll]] for (uint j = 0; j < 4; j++) wq[((xb ^ 1) * 64 + wr) * PW + wi * WS + j] = wv[j];
-            wsc[xb ^ 1][wr][wi] = d; wmn[xb ^ 1][wr][wi] = m;
+            WSC(xb ^ 1, wr, wi) = d; WMN(xb ^ 1, wr, wi) = m;
         }
     }
     [[unroll]] for (uint mt = 0; mt < 2; mt++)

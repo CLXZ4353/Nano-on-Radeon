@@ -402,14 +402,23 @@ impl NemoDev {
     }
 
     pub fn kv_up_half(&self, d: &Dev, il: usize, k: &[u16], v: &[u16], idx: &[u16], start: usize, dims: AttnDims) -> Option<()> {
+        self.append_half(d, il, &k[start*dims.hd..], &v[start*dims.hd..], &idx[start*dims.id..], start, dims)
+    }
+
+    pub fn append_half(&self, d: &Dev, il: usize, k: &[u16], v: &[u16], idx: &[u16], start: usize, dims: AttnDims) -> Option<()> {
         let kv = self.layers[il].kv.as_ref()?;
         for (src, dst, width) in [(k, &kv.kc, dims.hd), (v, &kv.vc, dims.hd), (idx, &kv.ic, dims.id)] {
-            let at = start * width;
-            for (i, chunk) in src[at..].chunks(1 << 20).enumerate() {
-                be(d).put(chunk, dst, at + (i << 20)).ok()?;
+            for (i, chunk) in src.chunks(1 << 20).enumerate() {
+                be(d).put(chunk, dst, start*width + (i << 20)).ok()?;
             }
         }
         Some(())
+    }
+
+    pub fn packed_prefix(&self, d: &Dev, il: usize, rows: usize, dims: AttnDims) -> Option<[Vec<u16>; 3]> {
+        let kv = self.layers[il].kv.as_ref()?;
+        Some([be(d).get(&kv.kc, 0, rows*dims.hd).ok()?, be(d).get(&kv.vc, 0, rows*dims.hd).ok()?,
+              be(d).get(&kv.ic, 0, rows*dims.id).ok()?])
     }
 
     pub fn kv_up(&self, d: &Dev, il: usize, k: &[f32], v: &[f32], idx: &[f32], start: usize, dims: AttnDims) -> Option<()> {
@@ -421,6 +430,157 @@ impl NemoDev {
                 be(d).put(&packed, dst, at + (i << 20)).ok()?;
             }
         }
+        Some(())
+    }
+}
+
+/// Three persistent residual rows, mixer input, router input, update and
+/// shared output per token. None of these alias the expert staging area.
+pub(super) struct Prompt {
+    b: Buf,
+    n: usize,
+    pub nt: usize,
+    attention: Option<Buf>,
+}
+
+// A 96-query tile keeps more radix selection waves busy near 256k.
+// Cap the extra score storage at 32 MiB over the usual 64 MiB budget.
+// Align long-context tiles to the score kernel's 16-query workgroups.
+fn prompt_tile(nt: usize, keys: usize) -> usize {
+    let rows = 16 * 1024 * 1024 / keys;
+    let rows = if (65536..=262144).contains(&keys) {
+        (rows / 16 * 16).max(96)
+    } else { rows };
+    nt.min(rows)
+}
+
+impl Prompt {
+    pub fn new(d: &Dev, n: usize, xs: &[Vec<f32>]) -> Option<Self> {
+        if be(d).name() != "vulkan" || n != 3072 || xs.iter().any(|x| x.len() != 3*n) { return None; }
+        let b = be(d).alloc(7*4*n*xs.len()).ok()?;
+        be(d).put(&xs.concat(), &b, 0).ok()?;
+        Some(Self { b, n, nt: xs.len(), attention: None })
+    }
+
+    fn at(&self, slot: usize) -> u64 { self.b.addr() + (4*slot*self.n*self.nt) as u64 }
+
+    pub fn inputs(&self, d: &Dev, nd: &NemoDev, il: usize, eps: f32) -> Option<()> {
+        let l = &nd.layers[il];
+        if let Some((w, norm)) = l.ffn.as_ref().and_then(|f| f.route.as_ref()) {
+            be(d).nemo_prompt_read(self.at(0), w.addr(), norm.addr(), self.at(4), self.n, eps, self.nt).ok()?;
+        }
+        be(d).nemo_prompt_read(self.at(0), l.attn_hc.read(), l.attn_norm.addr(), self.at(3), self.n, eps, self.nt).ok()
+    }
+
+    pub fn mixer_io(&self) -> (u64, u64) { (self.at(3), self.at(5)) }
+
+    // Q occupies the first 4096 columns of slots 5 and 6. The smaller
+    // projections are read back together to maintain the host KV mirror.
+    pub fn attention_project(&mut self, d: &Dev, ms: [&Mat; 5], o: &Mat, n_kv: usize) -> Option<Vec<f32>> {
+        let nt = self.nt;
+        if ms.iter().zip([4096, 256, 256, 128, 4]).any(|(m, rows)| m.rows != rows || m.cols != self.n)
+            || o.cols != 4096 || o.rows != self.n
+            || ms.iter().copied().chain([o]).any(|m| !d.on_first(m) || m.gpu == Some(STAGED)) { return None; }
+        let tile = prompt_tile(nt, n_kv);
+        let work = if n_kv > 2048 { tile*(n_kv+2048) + 65538 } else { n_kv*512 };
+        let bytes = 4*(nt*4096 + work);
+        if self.attention.as_ref().is_none_or(|b| b.len() < bytes) {
+            self.attention = Some(be(d).alloc(bytes).ok()?);
+        }
+        let mut y = self.at(5);
+        for (i, m) in ms.into_iter().enumerate() {
+            if i == 4 && n_kv <= 2048 { break; }
+            let mode = if i == 0 { 0 } else { crate::backend::SAME_X };
+            be(d).gemm_dense(d.tensor(m.gpu?), nt, self.at(3), self.n, y, m.rows, mode).ok()?;
+            y += (4*nt*m.rows) as u64;
+        }
+        be(d).get(&self.b, nt*(5*self.n+4096), nt*640).ok()
+    }
+
+    pub fn index_input(&self, d: &Dev) -> Option<Vec<f32>> {
+        be(d).get::<f32>(&self.b, 3*self.n*self.nt, self.n*self.nt).ok()
+    }
+
+    // All projections from slot 3 are complete. Replace it with the
+    // normalized input and write IQ over the consumed K/V projection rows.
+    // The following four index weights per token remain live.
+    pub fn index_project(&self, d: &Dev, m: &Mat, normed: &[f32]) -> Option<()> {
+        if self.nt <= 4 || m.cols != self.n || m.rows != 512 || normed.len() != self.nt*self.n
+            || !d.on_first(m) || m.gpu == Some(STAGED) { return None; }
+        let iq = self.at(5) + (4*self.nt*4096) as u64;
+        be(d).put(normed, &self.b, 3*self.nt*self.n).ok()?;
+        be(d).gemm_dense(d.tensor(m.gpu?), self.nt, self.at(3), self.n, iq, 512, 0).ok()
+    }
+
+    pub fn attention_finish(&self, d: &Dev, cache: &DevKv, o: &Mat, p0: usize, k: &[f32], v: &[f32], iq: Option<&[f32]>) -> Option<()> {
+        let nt = self.nt;
+        let n = p0+nt;
+        let tmp = self.attention.as_ref()?;
+        let work = tmp.addr() + (4*4096*nt) as u64;
+        let q = self.at(5);
+        if n <= 2048 {
+            if k.len() != n*256 || v.len() != n*256 { return None; }
+            be(d).put(k, tmp, 4096*nt).ok()?;
+            be(d).put(v, tmp, 4096*nt + 256*n).ok()?;
+            be(d).nemo_attn_chunk(q, work, work+(4*256*n) as u64, tmp.addr(), p0, nt, 16, 256, 1./16.).ok()?;
+        } else {
+            if let Some(iq) = iq {
+                if iq.len() != nt*512 { return None; }
+                be(d).put(iq, &self.b, nt*(5*self.n+4096)).ok()?;
+            }
+            let tile = prompt_tile(nt, n);
+            let ids = work + (4*(tile*n+65538)) as u64;
+            for first in (0..nt).step_by(tile) {
+                let count = tile.min(nt-first);
+                let keys = p0 + first + count;
+                let query = q + (4*(nt*4096+first*512)) as u64;
+                let weights = q + (4*(nt*4736+first*4)) as u64;
+                be(d).nemo_select_half(query, weights, cache.ic.addr(), work, ids, count, keys, 1./512f32.sqrt()).ok()?;
+                let off = (4*first*4096) as u64;
+                be(d).nemo_attend_half(q+off, cache.kc.addr(), cache.vc.addr(), ids, tmp.addr()+off, p0+first, count, 16, 1./16.).ok()?;
+            }
+        }
+        be(d).gemm_dense(d.tensor(o.gpu?), nt, tmp.addr(), 4096, self.at(5), self.n, 0).ok()
+    }
+
+    pub fn attention_input(&self, d: &Dev) -> Option<Vec<Vec<f32>>> {
+        let x = self.index_input(d)?;
+        Some(x.chunks_exact(self.n).map(|row| row.to_vec()).collect())
+    }
+
+    pub fn attention_output(&self, d: &Dev, y: &[Vec<f32>]) -> Option<()> {
+        be(d).put(&y.concat(), &self.b, 5*self.n*self.nt).ok()
+    }
+
+    pub fn after_mixer(&self, d: &Dev, nd: &NemoDev, il: usize, eps: f32) -> Option<()> {
+        let l = &nd.layers[il];
+        let hc = &l.attn_hc;
+        be(d).nemo_prompt_write(self.at(0), hc.mix(), hc.write(), self.at(5), 0, self.n, self.nt).ok()?;
+        if let Some(f) = &l.ffn {
+            be(d).nemo_prompt_read(self.at(0), f.hc.read(), f.norm.addr(), self.at(3), self.n, eps, self.nt).ok()?;
+        }
+        Some(())
+    }
+
+    pub fn project(&self, d: &Dev, ms: [&Mat; 4], lim: f32) -> Option<(Vec<f32>, Vec<f32>)> {
+        let [gate, lat, up, down] = ms;
+        let io = (self.at(4), self.at(3), self.at(6));
+        let (lg, la, _) = d.nemo_moe_chunk_in(gate, lat, up, down, &[], &[], self.nt, lim, Some(io))?;
+        Some((lg, la))
+    }
+
+    pub fn finish(&self, d: &Dev, nd: &NemoDev, il: usize, up: &Mat, lat: &[Vec<f32>]) -> Option<()> {
+        let hc = &nd.layers[il].ffn.as_ref()?.hc;
+        let w = d.tensor(up.gpu?);
+        be(d).put(&lat.concat(), &self.b, 4*self.n*self.nt).ok()?;
+        be(d).gemm_dense(w, self.nt, self.at(4), up.cols, self.at(5), self.n, 0).ok()?;
+        be(d).nemo_prompt_write(self.at(0), hc.mix(), hc.write(), self.at(5), self.at(6), self.n, self.nt).ok()
+    }
+
+    pub fn download(&self, d: &Dev, xs: &mut [Vec<f32>], all: bool) -> Option<()> {
+        let first = if all { 0 } else { self.nt-1 };
+        let rows = be(d).get::<f32>(&self.b, first*3*self.n, (self.nt-first)*3*self.n).ok()?;
+        for (x, row) in xs[first..].iter_mut().zip(rows.chunks_exact(3*self.n)) { x.copy_from_slice(row); }
         Some(())
     }
 }

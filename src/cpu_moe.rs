@@ -2766,6 +2766,14 @@ mod avx2 {
         let (mut idx, mut sh) = ([[0u8; 64]; 2], [[0u32; 16]; 2]);
         let mut t = 0;
         while t < 32 {
+            // TQ2T uses consecutive bytes in forward order. The high
+            // byte is the preceding one, wrapping at the block boundary.
+            if n == 32 {
+                idx[t / 16][4 * (t % 16)] = t as u8;
+                idx[t / 16][4 * (t % 16) + 1] = ((t + 31) & 31) as u8;
+                t += 1;
+                continue;
+            }
             let off = (31 - t) * (n / 4);
             let mut j = 0;
             while j < 4 { idx[t / 16][4 * (t % 16) + j] = ((off / 8 + j) % n) as u8; j += 1; }
@@ -2780,35 +2788,43 @@ mod avx2 {
     /// `dot_tq_i`'s and the float steps are the same, so the result is the same bits. 7600X, one thread, best of 15:
     /// 16.4 -> 12.6 ns a block (TQK6), 16.3 -> 12.7 (TQK7); a gather for the 8 table rows took 12.9.
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi")]
-    unsafe fn dot_tq_v512<const B: usize>(row: &[u8], xq: &[Q8K]) -> f32 { unsafe {
+    unsafe fn dot_tq_v512<const B: usize, const N: usize>(row: &[u8], xq: [&[Q8K]; N]) -> [f32; N] { unsafe {
         let (idx, sh) = const { tq_lanes(B - 2) };
         let tab = crate::quant::TQ_STATES_I16.as_ptr() as *const i64;
         let (i0, i1) = (_mm512_loadu_si512(idx[0].as_ptr() as *const _), _mm512_loadu_si512(idx[1].as_ptr() as *const _));
         let (h0, h1) = (_mm512_loadu_si512(sh[0].as_ptr() as *const _), _mm512_loadu_si512(sh[1].as_ptr() as *const _));
         let (m15, keep) = (_mm512_set1_epi32(0x7fff), (1u64 << (B - 2)) - 1);
-        let mut acc = _mm256_setzero_ps();
+        let mut acc = [_mm256_setzero_ps(); N];
         let mut st = [0u32; 32];
         for (i, b) in row.chunks_exact(B).enumerate() {
-            let y = &xq[i / 2];
-            let a = y.qs.as_ptr().add(128 * (i % 2));
+            let ys = xq.map(|x| &x[i / 2]);
             let v = _mm512_maskz_loadu_epi8(keep, b.as_ptr().add(2) as *const i8);
             _mm512_storeu_si512(st.as_mut_ptr() as *mut _, _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(i0, v), h0), m15));
             _mm512_storeu_si512(st.as_mut_ptr().add(16) as *mut _, _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(i1, v), h1), m15));
-            let mut sum = _mm512_setzero_si512();
+            let mut sums = [_mm512_setzero_si512(); N];
             for g in 0..4 {
                 let r = |k: usize| *tab.add(st[8 * g + k] as usize);
                 let w = _mm512_setr_epi64(r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7));
-                let x = _mm512_cvtepi8_epi16(_mm256_loadu_si256(a.add(32 * g) as *const __m256i));
-                sum = _mm512_dpwssd_epi32(sum, w, x);
+                for j in 0..N {
+                    let a = ys[j].qs.as_ptr().add(128 * (i % 2) + 32 * g);
+                    let x = _mm512_cvtepi8_epi16(_mm256_loadu_si256(a as *const __m256i));
+                    sums[j] = _mm512_dpwssd_epi32(sums[j], w, x);
+                }
             }
-            let sum = _mm256_add_epi32(_mm512_castsi512_si256(sum), _mm512_extracti64x4_epi64::<1>(sum));
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(d16(b) * y.d), _mm256_cvtepi32_ps(sum), acc);
+            for j in 0..N {
+                let sum = _mm256_add_epi32(_mm512_castsi512_si256(sums[j]), _mm512_extracti64x4_epi64::<1>(sums[j]));
+                acc[j] = _mm256_fmadd_ps(_mm256_set1_ps(d16(b) * ys[j].d), _mm256_cvtepi32_ps(sum), acc[j]);
+            }
         }
-        hsum(acc) * (1.0 / 8192.0)
+        acc.map(|v| hsum(v) * (1.0 / 8192.0))
     } }
 
-    /// `dot_tq_v512`; only for a CPU with its features (`int_dot` checks).
-    pub fn dot_tq_v<const B: usize>(row: &[u8], xq: &[Q8K]) -> f32 { unsafe { dot_tq_v512::<B>(row, xq) } }
+    /// The caller checks VBMI and VNNI before selecting either kernel.
+    pub fn dot_tq_v<const B: usize>(row: &[u8], xq: &[Q8K]) -> f32 { unsafe { dot_tq_v512::<B, 1>(row, [xq])[0] } }
+
+    pub fn dot4_tq2t(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
+        unsafe { dot_tq_v512::<34, 4>(row, xq) }
+    }
 
     pub fn has_avx512_tq() -> bool {
         is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl")
@@ -4322,6 +4338,11 @@ fn default_affine4<const SIMD: bool>(ty: GgmlType) -> Option<AffineDot<4>> {
 /// Four dots of one row at once, with the bits of `int_dot`'s kernel: the row is read and decoded once, and the
 /// four sums do not wait for each other. None where no such kernel exists; the caller then uses `int_dot`.
 pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
+    #[cfg(target_feature = "avx2")]
+    if ty == GgmlType::TQ2T && avx2::has_avx512_tq()
+        && std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_TQ_F32").is_none() {
+        return Some(avx2::dot4_tq2t);
+    }
     if prefer_shared_int() {
         #[cfg(target_feature = "avx2")]
         if std::env::var_os("STRATA_SCALAR").is_none() {
@@ -5850,6 +5871,29 @@ mod tests {
     }
 
     /// The AVX-512 trellis kernel gives the bits of the AVX2 one (rows of 640 and 2560 values, random activations).
+    #[cfg(target_feature = "avx2")]
+    #[test]
+    fn nemo_tq2t_four_inputs_match_single_dots() {
+        if !avx2::has_avx512_tq() { return; }
+        let mut r = 0x9E3779B97F4A7C15u64;
+        let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r };
+        for n in [128, 768, 4096] {
+            let inputs: [_; 4] = std::array::from_fn(|_| {
+                let x: Vec<_> = (0..n).map(|_| (rnd() % 20001) as f32 / 10000.0 - 1.0).collect();
+                quantize_q8k(&x)
+            });
+            for _ in 0..256 {
+                let mut row: Vec<u8> = (0..n / 128 * 34).map(|_| rnd() as u8).collect();
+                for b in row.chunks_exact_mut(34) {
+                    b[..2].copy_from_slice(&f16::from_f32((rnd() % 1000) as f32 * 1e-4).to_le_bytes());
+                }
+                let xs = inputs.each_ref().map(Vec::as_slice);
+                let reference = xs.map(|x| avx2::dot_tq_i::<34>(&row, x).to_bits());
+                assert_eq!(avx2::dot4_tq2t(&row, xs).map(f32::to_bits), reference);
+            }
+        }
+    }
+
     #[cfg(target_feature = "avx2")]
     #[test]
     fn tq_avx512_matches_avx2() {

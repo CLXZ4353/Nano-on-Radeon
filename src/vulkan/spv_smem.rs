@@ -318,6 +318,8 @@ mod tests {
         // The COOP variant reads the IQ tables from the buffer too (a shared copy made it ask for 49168, 16 over 48 KB).
         assert_eq!(shared_bytes("gemmi", &[0, 10, 84, 0, 0], 0).unwrap(), 49152);
         assert_eq!(shared_bytes("gemmi_16", &[0, 10, 84, 0, 0], 0).unwrap(), 40960);
+        assert_eq!(shared_bytes("gemmi_16", &[0, 12, 144, 0, 0], 0).unwrap(), 36864);
+        assert_eq!(shared_bytes("gemmi_16", &[0, 14, 210, 0, 0], 0).unwrap(), 36864);
         assert_eq!(shared_bytes("gemmi_s_16", &[0, 10, 84, 0, 0], 0).unwrap(), 20992);
     }
 

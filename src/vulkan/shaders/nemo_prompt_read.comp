@@ -1,0 +1,40 @@
+#version 460
+layout(local_size_x = 128) in;
+#include "common.glsl"
+// A workgroup owns one row. Preserve the host RMS fold, including the
+// rounding between a product and the next add, for prompt token parity.
+layout(push_constant) uniform P { F32 x; F32 w; F32 norm; F32 o; uint n; float eps; } p;
+shared float squares[3072];
+shared float factor;
+void main() {
+    uint n = p.n, lane = gl_LocalInvocationID.x, row = gl_WorkGroupID.x * n;
+    precise float values[24];
+    for (uint i = lane; i < n; i += 128) {
+        uint at = 3*row + i;
+        precise float v = p.w.v[0]*p.x.v[at] + p.w.v[1]*p.x.v[at+n] + p.w.v[2]*p.x.v[at+2*n];
+        values[i/128] = v;
+        squares[i] = v*v;
+    }
+    barrier();
+    if (lane == 0) {
+        precise float s = 0.;
+        for (uint i = 0; i < n; i += 32) {
+            [[unroll]] for (uint j = 0; j < 32; ++j) s += squares[i+j];
+        }
+#ifdef NO_FP64
+        factor = fdiv(1., sqrt_(fdiv(s, float(n)) + p.eps));
+#else
+        precise float ms = float(double(s) / double(n)) + p.eps;
+        precise float root = float(sqrt(double(ms)));
+        // Keep the host rounding boundary at sqrtf. RADV can otherwise fold
+        // the float conversion into the reciprocal of the double root.
+        precise double inv = 1.0lf / double(uintBitsToFloat(floatBitsToUint(root) & 0x7fffffffu));
+        factor = float(inv);
+#endif
+    }
+    barrier();
+    for (uint i = lane; i < n; i += 128) {
+        precise float result = (values[i/128] * factor) * p.norm.v[i];
+        p.o.v[row+i] = result;
+    }
+}

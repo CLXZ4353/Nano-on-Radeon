@@ -6425,6 +6425,10 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             .unwrap_or_else(|| ["low".to_string(), "medium".to_string(), "high".to_string()].to_vec())
     });
     s.stats.lock().unwrap().efforts = effort_levels(arch, l.tpl, raon_names.as_deref());
+    #[cfg(target_os = "linux")]
+    if arch == rusting_strata::nemochonk::ARCH && std::env::var("STRATA_NEMO_SPLIT").as_deref() == Ok("1") {
+        if let Err(e) = serve::Usage::warm(&usage_file()) { say!("stats warm-up: {e:#}"); }
+    }
     say!("loaded {}", l.name);
     if let Some(mut w) = w.take() {
         let b = json!({"loaded": l.name}).to_string();
@@ -6928,7 +6932,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     // A failed write must not fail the reply; it is reported.
                     if let Err(err) = writeln!(f.lock().unwrap(), "{v}") { say!("usage log: {err}"); }
                 }
+                #[cfg(target_os = "linux")]
+                let reads = || std::fs::read_to_string("/proc/self/io").ok()?.lines()
+                    .find_map(|s| s.strip_prefix("read_bytes: ")?.parse::<u64>().ok());
+                #[cfg(target_os = "linux")]
+                let before = std::env::var_os("STRATA_NEMO_IO_TRACE").and_then(|_| reads());
                 if let Err(err) = serve::Usage::add(&usage_file(), key_name, last) { say!("stats: {err:#}"); }
+                #[cfg(target_os = "linux")]
+                if let (Some(a), Some(b)) = (before, before.and_then(|_| reads())) {
+                    eprintln!("usage read_bytes before={a} delta={}", b.saturating_sub(a));
+                }
             };
             // A model outside the main engine answers the request itself (it fails before it writes).
             if let Runner::Own(chat) = r {

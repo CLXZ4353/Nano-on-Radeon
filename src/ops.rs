@@ -503,6 +503,26 @@ impl Sampler {
         let tail = ch.remainder().iter().fold(f32::NEG_INFINITY, |a, &x| a.max(x));
         let m = ch.fold([f32::NEG_INFINITY; 16], |mut a, c| { for j in 0..16 { a[j] = a[j].max(c[j]) } a })
             .into_iter().fold(tail, f32::max);
+        // With no nucleus cut, weights below min_p can be discarded
+        // before sorting. At unit temperature exp(-6) < 0.005. Use the
+        // same subtraction and exponential at the cutoff as the full path.
+        if self.temp == 1.0 && self.top_p == 1.0 && self.min_p >= 0.005 {
+            let mut kept = Vec::new();
+            for (id, &logit) in logits.iter().enumerate() {
+                let x = logit - m;
+                if x > -6.0 {
+                    let weight = x.exp();
+                    if weight >= self.min_p { kept.push((id, weight)); }
+                }
+            }
+            // Below 2^16 the f32 sum advances for every weight >= 0.005,
+            // so the original top_p loop cannot cut inside this prefix.
+            if kept.len() < 65536 {
+                kept.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                if self.top_k > 0 { kept.truncate(self.top_k); }
+                return kept;
+            }
+        }
         let lo = m - 21.0 * self.temp;
         // Tokens below e^-20 of the best one are dropped first so only a few are sorted, not the whole vocabulary.
         let mut c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo)
@@ -549,6 +569,20 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nano_sampling_matches_full_sort() {
+        let boundary = 0.005f32.ln();
+        let mut logits = vec![0., 0., boundary, boundary.next_up(), boundary.next_down(), f32::NEG_INFINITY];
+        logits.extend((0..262144).map(|i| -((i * 73 % 10007) as f32) / 400.));
+        for top_k in [0, 1, 100] {
+            let mut s = Sampler { temp: 1., top_p: 1., top_k, min_p: 0., ..Sampler::greedy() };
+            let mut reference = s.cands(&logits);
+            reference.retain(|x| x.1 >= 0.005);
+            s.min_p = 0.005;
+            assert_eq!(s.cands(&logits), reference);
+        }
+    }
 
     #[test]
     fn min_p_drops_the_unlikely_tokens() {

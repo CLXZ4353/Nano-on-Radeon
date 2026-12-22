@@ -34,6 +34,30 @@ impl Buf {
     pub fn len(&self) -> usize { self.len }
 }
 
+/// A coherent VRAM mapping used for one group of streamed matrices at a time.
+/// The buffer owner keeps the mapping alive and synchronizes on drop.
+pub struct UploadVram {
+    buf: Buf,
+    ptr: usize,
+}
+
+impl UploadVram {
+    /// SAFETY: `ptr` must be a writable coherent mapping of all of `buf`
+    /// and remain valid on any thread until the buffer is dropped.
+    pub(crate) unsafe fn new(buf: Buf, ptr: *mut u8) -> Self { Self { buf, ptr: ptr as usize } }
+    pub(crate) fn len(&self) -> usize { self.buf.len() }
+    pub(crate) fn addr(&self) -> u64 { self.buf.addr() }
+
+    /// The caller must finish prior GPU uses of this range before writing,
+    /// then submit the consumer after the write.
+    pub(crate) fn write(&mut self, at: usize, data: &[u8]) {
+        assert!(at <= self.len() && data.len() <= self.len() - at);
+        // SAFETY: the owner holds the mapping, the range is in bounds and
+        // this object provides no way to borrow the mapped bytes as input.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (self.ptr as *mut u8).add(at), data.len()); }
+    }
+}
+
 #[derive(Clone)]
 pub struct GpuTensor {
     pub ty: GgmlType,
@@ -240,6 +264,9 @@ pub trait Backend: Send {
     }
     /// Zeroed buffer of `bytes` (at least 1).
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf>;
+    /// Optional coherent, host-writable device-local storage. The mapping
+    /// stays valid until the buffer is dropped. Submit after host writes.
+    fn alloc_upload_vram(&self, _bytes: usize) -> Option<UploadVram> { None }
     /// Keep `bytes` of this device's VRAM free (`--vram-margin`): an `alloc` of 1 MiB or more that would leave less
     /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
     /// default, sets no floor. Backends that do not check it ignore it.
@@ -551,6 +578,8 @@ pub trait Backend: Send {
     /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
     /// (`n` floats each).
     fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
+    fn nemo_prompt_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("unsupported prompt read") }
+    fn nemo_prompt_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _shared: u64, _n: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("unsupported prompt write") }
     /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
     fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
     /// NemoChonk attention layer, one token: row `pos` of the K, V (f16-rounded) and indexer-key (layer-normed with `nw`, `nb`) caches.

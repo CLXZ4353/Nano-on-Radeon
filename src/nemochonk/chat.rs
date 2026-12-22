@@ -638,11 +638,41 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
     Ok(smp)
 }
 
+/// Loading the GGUF can reclaim the server's own code and shared libraries.
+/// Prefault readable image segments before advertising readiness. Exclude
+/// device mappings, GGUFs and anonymous memory. Include private driver data.
+#[cfg(target_os = "linux")]
+fn warm_runtime() -> Result<()> {
+    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    let exe = std::fs::read_link("/proc/self/exe")?;
+    let mut total = 0usize;
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(range) = fields.next() else { continue };
+        if !matches!(fields.next(), Some("r-xp" | "r--p" | "rw-p")) { continue; }
+        let Some(path) = fields.nth(3) else { continue };
+        if std::path::Path::new(path) != exe && !path.starts_with("/usr/lib/") { continue; }
+        let Some((a, b)) = range.split_once('-') else { continue };
+        let start = usize::from_str_radix(a, 16)?;
+        let len = usize::from_str_radix(b, 16)? - start;
+        unsafe extern "C" {
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        // SAFETY: mlock is limited by RLIMIT_MEMLOCK. If unavailable, fall
+        // back to MADV_POPULATE_READ (22), which only requests read faults.
+        // The kernel validates each range, no userspace pointer dereference.
+        if crate::weights::mlock(start, len) == 0 || unsafe { madvise(start as *mut _, len, 22) == 0 } {
+            total += len;
+        }
+    }
+    crate::say!("NemoChonk: prefaulted {} MiB of runtime mappings", total >> 20);
+    Ok(())
+}
+
 /// The chat of `rustingstrata serve` for NemoChonk Nano (see `serve::Own`): one request at a time, JSON or SSE, the
 /// request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
-/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images are refused. The recurrent state and the
-/// K/V cannot be cut back, so the cache is reused only when the new prompt starts with every token fed so far, else
-/// the model starts over.
+/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`. Text continuations require an exact
+/// token prefix, either the current state or the last saved tool prompt boundary. Image rows must also match throughout the reused prefix.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, mmproj: Option<std::path::PathBuf>, mtp: Option<std::path::PathBuf>) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
@@ -660,9 +690,20 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         m.load_mtp(g_mtp)?;
     }
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
+    #[cfg(target_os = "linux")]
+    if std::env::var("STRATA_NEMO_SPLIT").as_deref() == Ok("1") {
+        m.split_residency(g)?;
+        if let Some(mut vp) = m.take_vision() {
+            vp.model.g.keep_nemo_vision()?;
+            m.set_vision(Some(vp));
+        }
+        warm_runtime()?;
+    }
     if std::env::var_os("STRATA_NEMO_WARM_EXPERTS").is_some() { m.warm_experts(); }
     let max_ctx = m.cfg.n_ctx;
     // numbers the call ids of a request, so they differ across the turns of a conversation
+    let turns = std::env::var("STRATA_NEMO_TURNS").as_deref() == Ok("1");
+    let mut boundary = None;
     let mut seq = 0u64;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut smp = request_sampler(&smp, q, tok, name, seed)?;
@@ -707,15 +748,23 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         }
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let t = std::time::Instant::now();
-        let keep = if embeds.is_empty() && !m.has_image_embeds() && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+        // The recurrent state cannot be rewound to an arbitrary common prefix.
+        // Validate image positions and projected values at each available checkpoint.
+        let eligible = turns || (embeds.is_empty() && !m.has_image_embeds());
+        let previous = boundary.take();
+        let keep = if eligible && m.toks.len() < ids.len() && ids.starts_with(&m.toks)
+            && m.image_prefix_matches(&embeds, m.toks.len()) {
             m.toks.len()
+        } else if eligible {
+            m.reuse_boundary(&ids, previous.filter(|(n, _)| m.image_prefix_matches(&embeds, *n)))
         } else {
-            m.reset();
             0
         };
+        if keep == 0 { m.reset(); }
         m.set_image_embeds(embeds);
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
+        if turns { boundary = m.turn_boundary(); }
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});

@@ -52,6 +52,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_s2_16", include_bytes!("spv/gemmi_s2_16.spv")),
     ("gemv_f", include_bytes!("spv/gemv_f.spv")),
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
+    ("nemo_prompt_relu_h", include_bytes!("spv/nemo_prompt_relu_h.spv")),
     ("nemo_relu_h", include_bytes!("spv/nemo_relu_h.spv")),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
@@ -106,6 +107,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_conv_chunk", include_bytes!("spv/nemo_conv_chunk.spv")),
     ("nemo_gdp_scan", include_bytes!("spv/nemo_gdp_scan.spv")),
     ("nemo_gdp_norm", include_bytes!("spv/nemo_gdp_norm.spv")),
+    ("nemo_prompt_read", include_bytes!("spv/nemo_prompt_read.spv")),
+    ("nemo_prompt_write", include_bytes!("spv/nemo_prompt_write.spv")),
     ("nemo_read", include_bytes!("spv/nemo_read.spv")),
     ("nemo_write", include_bytes!("spv/nemo_write.spv")),
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
@@ -114,6 +117,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
     ("nemo_attn_half", include_bytes!("spv/nemo_attn_half.spv")),
     ("nemo_scores", include_bytes!("spv/nemo_scores.spv")),
+    ("nemo_scores_chunk16", include_bytes!("spv/nemo_scores_chunk16.spv")),
+    ("nemo_select_wave32", include_bytes!("spv/nemo_select_wave32.spv")),
+    ("nemo_select_wide", include_bytes!("spv/nemo_select_wide.spv")),
+    ("nemo_scores_chunk", include_bytes!("spv/nemo_scores_chunk.spv")),
     ("nemo_scores_half", include_bytes!("spv/nemo_scores_half.spv")),
     ("nemo_radix", include_bytes!("spv/nemo_radix.spv")),
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
@@ -121,6 +128,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_finish", include_bytes!("spv/nemo_finish.spv")),
     ("nemo_split", include_bytes!("spv/nemo_split.spv")),
     ("nemo_reduce", include_bytes!("spv/nemo_reduce.spv")),
+    ("nemo_attend_heads", include_bytes!("spv/nemo_attend_heads.spv")),
     ("nemo_attend_half", include_bytes!("spv/nemo_attend_half.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
@@ -131,6 +139,7 @@ const SPV: &[(&str, &[u8])] = &[
 /// The kernels that use `double` (RoPE angles, quantizer reciprocals), built again with `-DNO_FP64` by `tools/gen_spirv.sh`:
 /// float-float arithmetic and `fdiv`, no Float64 capability. A device without shaderFloat64 (Intel Arc) runs these.
 const SPV_NOFP64: &[(&str, &[u8])] = &[
+    ("nemo_prompt_read", include_bytes!("spv/nemo_prompt_read_nofp64.spv")),
     ("attn_merge", include_bytes!("spv/attn_merge_nofp64.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip_nofp64.spv")),
     ("kv_store", include_bytes!("spv/kv_store_nofp64.spv")),
@@ -273,6 +282,7 @@ struct Inner {
     delta_sg: u32,
     /// AMD RDNA3 / RDNA3.5 (gfx11xx) or iGPU whose small L2 cache hurts from next-layer MoE prefetch.
     gfx11: bool,
+    wide_select: bool,
     /// gemv_q: a matrix with fewer rows than this many workgroups (rows / 8) splits each row over several subgroups
     /// (0 = never, except on Intel: 128).
     gemv_wgs: u32,
@@ -367,6 +377,8 @@ struct State {
     twait: u64,
     /// `tval` after the last `beside`: the compute submit after the next `beside` waits for it.
     tlag: u64,
+    /// `tval` after the last `copy_beside` / `copy_independent`: `copy_join` folds it into `twait`.
+    cwait: u64,
     pipes: HashMap<(&'static str, Vec<u32>), vk::Pipeline>,
     fence: vk::Fence,
     staging: (vk::Buffer, vk::DeviceMemory),
@@ -394,15 +406,14 @@ struct State {
 }
 
 /// Owner of one `Buf`: the buffer and its memory, freed on drop.
-struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64, device_bytes: usize }
+struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64, device_bytes: usize, mapped: bool }
 
 impl Drop for Mem {
     fn drop(&mut self) {
         let mut st = self.vk.st();
         let _ = self.vk.flush(&mut st); // queued work may still use the buffer
         st.bufs.remove(&self.addr);
-        // Host buffers are mapped in `buf` (`device_bytes` 0): unmapping precedes the free.
-        if self.device_bytes == 0 { unsafe { self.vk.dev.unmap_memory(self.mem) }; }
+        if self.mapped { unsafe { self.vk.dev.unmap_memory(self.mem) }; }
         unsafe { self.vk.dev.destroy_buffer(self.buf, None); self.vk.dev.free_memory(self.mem, None) }
         self.vk.freed.note(self.device_bytes);
     }
@@ -577,6 +588,7 @@ impl Vk {
         // The tiled fallback needs a 1024-thread workgroup and 32 KB of shared memory (see attn_prefill_tile.comp).
         let dev_props = unsafe { instance.get_physical_device_properties(pd) };
         let limits = dev_props.limits;
+        let wide_select = limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_work_group_size[0] >= 1024;
         let igpu = dev_props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
         // shaderFloat64: the kernels that use double have FP64-free variants (`SPV_NOFP64`), taken when the device has none
         // (Intel Arc) or with STRATA_VK_NO_FP64 set, to try them on a device that does.
@@ -681,7 +693,7 @@ impl Vk {
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
         let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
-            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0,
+            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
@@ -698,7 +710,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wide_select, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -965,6 +977,7 @@ impl Inner {
                 }
                 st.tring.clear();
                 st.cstaged = false;
+                st.cwait = 0;
             }
             if let Some((qp, names, tot)) = &mut st.prof { if !names.is_empty() {
                 let mut t = vec![0u64; 2 * names.len()];
@@ -1012,16 +1025,18 @@ impl Inner {
         let (Some(c), Some(q)) = (st.tcur.take(), self.tq) else { return Ok(()) };
         unsafe { self.dev.end_command_buffer(c) }?;
         st.tused.push(c);
-        st.tval += 1;
-        let (a, b, v) = (st.tstart, st.staged, st.tval);
-        st.tring.push_back((a, b, v));
+        let (a, b) = (st.tstart, st.staged);
         st.tbytes = 0;
-        let (wv, sv, ws, ss, wst) = ([st.bwait], [st.tval], [self.csem], [self.tsem], [vk::PipelineStageFlags::TRANSFER]);
-        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
-        let cs = [c];
-        let si = vk::SubmitInfo::default().command_buffers(&cs).wait_semaphores(&ws).wait_dst_stage_mask(&wst)
-            .signal_semaphores(&ss).push_next(&mut tl);
-        unsafe { self.dev.queue_submit(q, &[si], vk::Fence::null()) }?;
+        submit_signal(&mut st.tval, |signal| {
+            let (wv, sv, ws, ss, wst) = ([st.bwait], [signal], [self.csem], [self.tsem], [vk::PipelineStageFlags::TRANSFER]);
+            let nw = (st.bwait > 0) as usize;
+            let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..nw]).signal_semaphore_values(&sv);
+            let cs = [c];
+            let si = vk::SubmitInfo::default().command_buffers(&cs).wait_semaphores(&ws[..nw]).wait_dst_stage_mask(&wst[..nw])
+                .signal_semaphores(&ss).push_next(&mut tl);
+            unsafe { self.dev.queue_submit(q, &[si], vk::Fence::null()) }
+        })?;
+        st.tring.push_back((a, b, st.tval));
         st.busy = true;
         Ok(())
     }
@@ -1206,12 +1221,14 @@ impl Vk {
         let (buf, mem) = self.0.buffer(bytes, wants)?;
         let host = wants != DEVICE;
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
-        let owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if host { 0 } else { bytes } };
+        let local = wants.iter().all(|f| f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
+        let mut owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if local { bytes } else { 0 }, mapped: false };
         let mut st = self.0.st();
         st.bufs.insert(addr, (buf, bytes));
         let mut ptr = std::ptr::null_mut();
         if host {
             ptr = unsafe { self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?.cast::<u8>();
+            owner.mapped = true;
             unsafe { ptr.write_bytes(0, bytes) };
         } else {
             // Outside any graph being recorded: zeroing is done once, now.
@@ -1416,6 +1433,15 @@ impl Backend for Vk {
         Ok(self.buf(bytes, DEVICE)?.0)
     }
 
+    fn alloc_upload_vram(&self, bytes: usize) -> Option<crate::backend::UploadVram> {
+        if self.0.igpu || self.0.margin.load(std::sync::atomic::Ordering::Relaxed) != 0 { return None; }
+        // Only the coherent VRAM type. The mailbox's host-RAM fallback
+        // would force repeated PCIe reads in every GEMM tile.
+        let (buf, ptr) = self.buf(bytes, &BAR[..1]).ok()?;
+        // SAFETY: buf owns this host-coherent mapping through Mem::drop.
+        Some(unsafe { crate::backend::UploadVram::new(buf, ptr) })
+    }
+
     fn set_vram_margin(&self, bytes: usize) { self.0.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
 
     /// `STRATA_KV_HOST` on Vulkan: the K/V cache in host-visible memory (GTT on a discrete AMD card), which the
@@ -1431,7 +1457,7 @@ impl Backend for Vk {
         if st.step_pos.is_some_and(|(a, _)| dst.addr() + off as u64 == a) { st.step_pos = None; }
         // A small copy goes inline into the open command buffer, with no staging round trip and no wait: the next
         // submit (a graph replay or a flush) carries it.
-        if !src.is_empty() && src.len() <= 65536 && src.len() % 4 == 0 && st.rec.is_none() {
+        if !src.is_empty() && src.len() <= 65536 && src.len() % 4 == 0 && st.rec.is_none() && !st.beside {
             let (b, o) = st.find(dst.addr() + off as u64, src.len())?;
             if o % 4 == 0 {
                 let cb = self.0.open_cb(&mut st)?;
@@ -1609,7 +1635,7 @@ impl Backend for Vk {
         self.0.tsubmit(&mut st)?;
         self.0.submit(&mut st, None, false)?;
         let tv = st.tval;
-        st.twait = std::mem::replace(&mut st.tlag, tv);
+        st.twait = st.twait.max(std::mem::replace(&mut st.tlag, tv));
         r
     }
     fn kick(&self) -> anyhow::Result<()> {
@@ -1635,8 +1661,65 @@ impl Backend for Vk {
     fn beside_join(&self) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return Ok(()); }
         let mut st = self.0.st();
-        st.twait = st.tval;
+        st.twait = st.twait.max(st.tval);
         st.tlag = 0;
+        Ok(())
+    }
+    fn copy_beside_overlaps(&self) -> bool { self.0.tq.is_some() && std::env::var_os("STRATA_VK_NO_COPY_BESIDE").is_none() }
+    fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if !self.copy_beside_overlaps() { return f(); }
+        let (prev, prev_tval) = {
+            let mut st = self.0.st();
+            ensure!(st.rec.is_none() && !st.batch, "copy_beside inside a graph or batch");
+            self.0.submit(&mut st, None, false)?;
+            st.bwait = st.cval;
+            (std::mem::replace(&mut st.beside, true), st.tval)
+        };
+        struct Off<'a>(&'a Inner, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.st().beside = self.1; }
+        }
+        let r = {
+            let _off = Off(&self.0, prev);
+            f()
+        };
+        let mut st = self.0.st();
+        self.0.tsubmit(&mut st)?;
+        if st.tval > prev_tval {
+            st.cwait = st.cwait.max(st.tval);
+        }
+        r
+    }
+    fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if !self.copy_beside_overlaps() { return f(); }
+        let (prev, prev_tval) = {
+            let mut st = self.0.st();
+            ensure!(st.rec.is_none() && !st.batch, "copy_independent inside a graph or batch");
+            st.bwait = 0;
+            (std::mem::replace(&mut st.beside, true), st.tval)
+        };
+        struct Off<'a>(&'a Inner, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.st().beside = self.1; }
+        }
+        let r = {
+            let _off = Off(&self.0, prev);
+            f()
+        };
+        let mut st = self.0.st();
+        self.0.tsubmit(&mut st)?;
+        if st.tval > prev_tval {
+            st.cwait = st.cwait.max(st.tval);
+        }
+        r
+    }
+    fn copy_join(&self) -> anyhow::Result<()> {
+        if !self.copy_beside_overlaps() { return Ok(()); }
+        let mut st = self.0.st();
+        if st.cwait > 0 {
+            st.twait = st.twait.max(st.cwait);
+            st.cwait = 0;
+        }
         Ok(())
     }
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
@@ -1853,10 +1936,21 @@ impl Backend for Vk {
             self.relu_sqr(x, n * rows, lim)?;
             return self.hadamard(x, 0, signs, 0, x, n, block, rows);
         }
+        if rows >= 32 && block == 128 && n % 128 == 0 && self.0.gfx11 && self.0.request_sg && !self.0.wave64 {
+            return self.run("nemo_prompt_relu_h", &[], [n.div_ceil(512), rows, 1],
+                &[&x, &signs, &(n as u32), &(1.0 / (block as f32).sqrt()), &lim]);
+        }
         self.run("nemo_relu_h", &[self.0.llama, block as u32, block.min(128) as u32], [n / block, rows, 1],
             &[&x, &0u64, &signs, &0u64, &x, &(n as u32), &(1.0 / (block as f32).sqrt()), &lim])
     }
     fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("relu_sqr", &[], [n.div_ceil(256), 1, 1], &[&x, &(n as u32), &lim]) }
+    fn nemo_prompt_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, nt: usize) -> anyhow::Result<()> {
+        ensure!(n > 0 && n <= 3072 && n % 32 == 0, "unsupported prompt width");
+        self.run("nemo_prompt_read", &[], [nt, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
+    }
+    fn nemo_prompt_write(&self, x: u64, mix: u64, wr: u64, u: u64, shared: u64, n: usize, nt: usize) -> anyhow::Result<()> {
+        self.run("nemo_prompt_write", &[], [n.div_ceil(256), nt, 1], &[&x, &mix, &wr, &u, &shared, &(n as u32)])
+    }
     fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
     }
@@ -1893,7 +1987,15 @@ impl Backend for Vk {
     /// Packed binary16 K, V and index keys. Projections and outputs remain f32.
     #[allow(clippy::too_many_arguments)]
     fn nemo_select_half(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
-        self.run("nemo_scores_half", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
+        let wave32 = nt >= 4 && self.0.gfx11 && self.0.request_sg && !self.0.wave64;
+        let (shader, keys, groups) = if wave32 {
+            ("nemo_scores_chunk16", 128, nt.div_ceil(16))
+        } else if nt >= 4 {
+            ("nemo_scores_chunk", 8, nt.div_ceil(4))
+        } else {
+            ("nemo_scores_half", 8, nt)
+        };
+        self.run(shader, &[], [nk.div_ceil(keys), groups, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
         if nt == 1 && (32768..=262144).contains(&nk) {
             for pass in 0..11u32 {
                 let groups = if pass % 2 == 0 { 256 } else { 1 };
@@ -1901,7 +2003,12 @@ impl Backend for Vk {
             }
             return Ok(());
         }
-        self.run("nemo_select", &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
+        // Long prefixes leave fewer queries per scratch tile. Use more
+        // waves per query to keep the device busy during radix selection.
+        let select = if wave32 && nk >= 65536 && self.0.wide_select && self.0.smem_limit >= 34824 {
+            "nemo_select_wide"
+        } else if wave32 { "nemo_select_wave32" } else { "nemo_select" };
+        self.run(select, &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
     }
 
     fn nemo_finish(&self, rows: u64, order: u64, weights: u64, norm: u64, out: u64, gpu: usize, eps: f32) -> anyhow::Result<()> {
@@ -1922,7 +2029,9 @@ impl Backend for Vk {
     /// Packed binary16 K, V and index keys. Projections and outputs remain f32.
     #[allow(clippy::too_many_arguments)]
     fn nemo_attend_half(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
-        self.run("nemo_attend_half", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale])
+        let grouped = self.0.gfx11 && nt > 1 && nh % 4 == 0 && self.0.smem_limit >= 41216;
+        let (shader, groups) = if grouped { ("nemo_attend_heads", nh/4) } else { ("nemo_attend_half", nh) };
+        self.run(shader, &[], [groups, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale])
     }
 
     fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
@@ -2563,13 +2672,17 @@ fn host_readback_requires_pending_work_outside_recording() {
 #[ignore = "requires Vulkan hardware"]
 fn host_readback_waits_only_for_the_requested_submission() -> anyhow::Result<()> {
     let gpu = Vk::new(0)?;
-    assert!(!gpu.copy_beside_overlaps());
     gpu.sync()?;
     assert!(gpu.kick_signal().is_err());
     gpu.batch(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
     gpu.graph(42, &mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
     if gpu.beside_overlaps() {
         gpu.beside(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+    }
+    if gpu.copy_beside_overlaps() {
+        gpu.copy_beside(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+        gpu.copy_independent(&mut || { assert!(gpu.kick_signal().is_err()); Ok(()) })?;
+        gpu.copy_join()?;
     }
     let (a, pa) = gpu.host_mailbox(64)?;
     let (b, pb) = gpu.host_mailbox(64)?;
@@ -2598,5 +2711,95 @@ fn host_readback_waits_only_for_the_requested_submission() -> anyhow::Result<()>
     drop(gpu);
     wait(second)?;
     for i in 0..64 { assert_eq!(unsafe { pb.cast::<f32>().add(i).read_volatile() }, 1.0); }
+    Ok(())
+}
+
+#[test]
+fn vulkan_copy_beside_and_independent_round_trip() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let overlaps = vk.copy_beside_overlaps();
+    eprintln!("vulkan_copy_beside_and_independent_round_trip: copy_beside_overlaps={overlaps} tq={}", vk.0.tq.is_some());
+    let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+    let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+        let mut out = vec![0f32; n];
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+        vk.dtoh(b, 0, dst).unwrap();
+        out
+    };
+    // Small (<= 64 KB, would otherwise inline via cmd_update_buffer) and large (> 64 KB, staged).
+    let n_small = 1024usize;
+    let n_large = 32768usize;
+    let small_src: Vec<f32> = (0..n_small).map(|i| (i as f32) * 0.25 + 1.0).collect();
+    let large_src: Vec<f32> = (0..n_large).map(|i| ((i % 97) as f32) * 0.5 - 10.0).collect();
+    let ones_s = vec![2.0f32; n_small];
+    let ones_l = vec![3.0f32; n_large];
+    let dst_s = vk.alloc(n_small * 4).unwrap();
+    let dst_l = vk.alloc(n_large * 4).unwrap();
+    let acc_s = vk.alloc(n_small * 4).unwrap();
+    let acc_l = vk.alloc(n_large * 4).unwrap();
+    vk.htod(to_bytes(&ones_s), &acc_s, 0).unwrap();
+    vk.htod(to_bytes(&ones_l), &acc_l, 0).unwrap();
+    // 1. copy_beside orders after prior compute and routes both small (<= 64 KB) and large copies to the transfer queue.
+    let t0 = vk.0.st().tval;
+    vk.add(acc_s.addr(), acc_s.addr(), n_small).unwrap();
+    vk.copy_beside(&mut || vk.htod(to_bytes(&small_src), &dst_s, 0)).unwrap();
+    let (t1, cw1) = { let st = vk.0.st(); (st.tval, st.cwait) };
+    vk.copy_beside(&mut || vk.htod(to_bytes(&large_src), &dst_l, 0)).unwrap();
+    let (t2, cw2) = { let st = vk.0.st(); (st.tval, st.cwait) };
+    vk.copy_join().unwrap();
+    let tw1 = vk.0.st().twait;
+    if overlaps {
+        assert!(t1 > t0 && cw1 == t1, "small copy_beside did not submit to transfer queue: t0={t0} t1={t1} cw1={cw1}");
+        assert!(t2 > t1 && cw2 == t2 && tw1 >= t2, "large copy_beside/copy_join did not arm twait: t1={t1} t2={t2} cw2={cw2} tw1={tw1}");
+    }
+    vk.add(acc_s.addr(), dst_s.addr(), n_small).unwrap();
+    vk.add(acc_l.addr(), dst_l.addr(), n_large).unwrap();
+    let got_s = read_f32(&vk, &acc_s, n_small);
+    let got_l = read_f32(&vk, &acc_l, n_large);
+    for i in 0..n_small { assert_eq!(got_s[i], 4.0 + small_src[i], "copy_beside small[{i}]"); }
+    for i in 0..n_large { assert_eq!(got_l[i], 3.0 + large_src[i], "copy_beside large[{i}]"); }
+
+    // 2. copy_independent overlaps independent transfers with queued compute and preserves twait across copy_join.
+    let small2: Vec<f32> = (0..n_small).map(|i| (i as f32) * 0.125 - 5.0).collect();
+    let large2: Vec<f32> = (0..n_large).map(|i| ((i % 53) as f32) * 0.25 + 7.0).collect();
+    let t3 = vk.0.st().tval;
+    vk.add(acc_s.addr(), acc_s.addr(), n_small).unwrap();
+    vk.copy_independent(&mut || {
+        vk.htod(to_bytes(&small2), &dst_s, 0)?;
+        vk.htod(to_bytes(&large2), &dst_l, 0)
+    }).unwrap();
+    let (t4, cw4) = { let st = vk.0.st(); (st.tval, st.cwait) };
+    vk.copy_join().unwrap();
+    let tw2 = vk.0.st().twait;
+    if overlaps {
+        assert!(t4 > t3 && cw4 == t4 && tw2 >= t4, "copy_independent/copy_join did not arm twait: t3={t3} t4={t4} cw4={cw4} tw2={tw2}");
+    }
+    eprintln!("vulkan_copy_beside_and_independent_round_trip: tval={t0}->{t1}->{t2}->{t4} twait=({tw1},{tw2})");
+    vk.add(acc_s.addr(), dst_s.addr(), n_small).unwrap();
+    vk.add(acc_l.addr(), dst_l.addr(), n_large).unwrap();
+    let got_s2 = read_f32(&vk, &acc_s, n_small);
+    let got_l2 = read_f32(&vk, &acc_l, n_large);
+    for i in 0..n_small { assert_eq!(got_s2[i], 2.0 * (4.0 + small_src[i]) + small2[i], "copy_independent small[{i}]"); }
+    for i in 0..n_large { assert_eq!(got_l2[i], (3.0 + large_src[i]) + large2[i], "copy_independent large[{i}]"); }
+}
+
+
+#[test]
+fn nemo_upload_vram_reuses_disjoint_ranges() -> anyhow::Result<()> {
+    let Ok(vk) = Vk::new(0) else { return Ok(()) };
+    let Some(mut upload) = vk.alloc_upload_vram(2 << 20) else {
+        eprintln!("SKIP: no coherent mapped VRAM");
+        return Ok(());
+    };
+    let half = upload.len() / 2;
+    let mut result = vec![0u8; upload.len()];
+    let view = Buf::new(upload.addr(), upload.len(), ());
+    for v in [37u8, 193, 0] {
+        upload.write(0, &vec![v; half]);
+        upload.write(half, &vec![!v; half]);
+        vk.dtoh(&view, 0, &mut result)?;
+        assert!(result[..half].iter().all(|&x| x == v));
+        assert!(result[half..].iter().all(|&x| x == !v));
+    }
     Ok(())
 }
