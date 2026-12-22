@@ -64,8 +64,17 @@ launcher enables cached turns and split residency by default. Allow about
 
 With `STRATA_NEMO_TURNS=1`, adding an image can reuse earlier text. Subsequent
 turns can reuse the same history when tokens and projected image rows match.
-The vision encoder still processes each submitted image. Editing or removing
-earlier images can require a full prefill.
+The server reuses FP32 projections for byte-identical images, even after
+a text cache reset. Editing or removing earlier images can require a full
+prefill. The per-model cache retains image bytes and projections in RAM
+across requests. Set `STRATA_NEMO_IMAGE_CACHE_MIB=0` to disable it or
+set a different memory budget (default 512 MiB with cached turns).
+
+The Radeon launcher enables Vulkan Pixtral encoding by default. In a local
+1920×1080 test, reusing GPU buffers and optimizing attention reduced encoding
+time from 23.55 to 13.27 seconds. All 2,199 projected rows across three test
+images matched the previous Vulkan implementation bit for bit. Set
+`STRATA_PIXTRAL_BLOCKS=0` to use that previous path.
 
 Run `python3 tools/check-nemo-image-cache.py` with Pillow against an idle
 server on port 1234. See the [benchmark report](docs/NEMO-HOUR.md) for
