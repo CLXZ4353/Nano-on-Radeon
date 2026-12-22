@@ -202,3 +202,24 @@ On synthetic text and shapes at 1920x1080 the minimum row cosine was
 (end to end, first request and two follow-ups). Compilation overlapped part
 of the baseline follow-ups. All three visible answers matched. These are
 single runs, not general accuracy or latency guarantees.
+
+## Reusing Pixtral Vulkan buffers
+
+For the 2048-wide Pixtral encoder (16 heads of 128, FFN 6144, adjacent
+RoPE pairs), the Vulkan launcher now reuses a workspace for all 30 blocks.
+The attention projections, rotation and attention output stay on the GPU.
+The FFN reuses the QKV allocation. RMSNorm and SiLU remain on CPU to
+preserve rounding. Set STRATA_PIXTRAL_BLOCKS=0 to use individual operations
+or STRATA_PIXTRAL_ATTN=0 to disable only the specialized attention shader.
+Set STRATA_PIXTRAL_TIMINGS=1 to log per-stage totals for the block path.
+
+To compare every FP32 output byte with the previous Vulkan path, run
+
+```bash
+cargo run --release --example pixtral_exact -- "$NEMO_DIR/mmproj-Nano-95B-A7B-F16.gguf" image.png other.png
+```
+
+On the RX 7800 XT, the comparison matched all 2199 rows on synthetic
+352x224, 413x725 and 1920x1080 images. The 1920x1080 image ran last on
+both paths and took 23.55 s and 13.27 s respectively for encoding alone.
+These single trials compare Vulkan implementations on one machine.

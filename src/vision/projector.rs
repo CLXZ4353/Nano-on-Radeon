@@ -18,6 +18,8 @@ use std::sync::Mutex;
 
 #[path = "deepseek.rs"]
 mod deepseek;
+#[path = "pixtral.rs"]
+mod pixtral;
 
 fn dbg() -> bool { std::env::var_os("STRATA_VISION_DEBUG").is_some() }
 
@@ -318,7 +320,17 @@ fn encode_pixtral(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Resul
         };
         (axis as f32 * c.rope_theta.powf(exp)).sin_cos()
     }).collect();
-    for il in 0..c.n_layer {
+    static BLOCKS_OFF: AtomicBool = AtomicBool::new(false);
+    let fused = (d, hd, c.n_head, c.n_ff) == (2048, 128, 16, 6144)
+        && n <= 16383 && rope_mode == "llama"
+        && std::env::var("STRATA_NEMO_VISION_VK").as_deref() == Ok("1")
+        && std::env::var("STRATA_PIXTRAL_BLOCKS").as_deref() != Ok("0");
+    let completed = if fused {
+        on_gpu(&BLOCKS_OFF, |b| pixtral::blocks(b, model, &x, &angles))
+    } else { None };
+    // A failed fast path keeps the original pre-LN state for a full retry.
+    let first = if let Some(result) = completed { x = result; c.n_layer } else { 0 };
+    for il in first..c.n_layer {
         let b = format!("v.blk.{il}");
         let xn = norm(&format!("{b}.ln1.weight"), &x)?;
         let mut q = linear(&format!("{b}.attn_q"), d, &xn, n, d)?;

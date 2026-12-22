@@ -1,0 +1,71 @@
+#version 460
+const uint HD = 128;
+layout(local_size_x = 128) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 q; F32 k; F32 v; F32 outp; uint n; uint nh; float scale; } p;
+
+// Pixtral 128-wide heads. Store the eight queries of each wave together per dimension.
+// Every lane still owns one key and the softmax visits 32-key tiles in
+// order, exactly as in vit_attn. Pad key rows to avoid bank conflicts.
+shared float qs[4 * 128 * 8], vs[32 * 128], ks[32 * 129], ps[4 * 32 * 8];
+void main() {
+    uint h = gl_WorkGroupID.y, q0 = gl_WorkGroupID.x * 32u, lane = LANE, w = WARP, tid = gl_LocalInvocationID.x;
+    uint n = p.n, ld = p.nh * HD;
+    for (uint i = tid; i < 32u * HD; i += 128u) {
+        uint r = i / HD, d = i - r * HD;
+        qs[(r / 8u * HD + d) * 8u + r % 8u] = q0 + r < n ? p.q.v[(q0 + r) * ld + h * HD + d] * p.scale : 0.0;
+    }
+    float ninf = uintBitsToFloat(0xff800000u);
+    float m[8], l[8], o[8][4];
+    [[unroll]] for (uint r = 0u; r < 8u; r++) {
+        m[r] = ninf; l[r] = 0.0;
+        [[unroll]] for (uint c = 0u; c < 4u; c++) o[r][c] = 0.0;
+    }
+    for (uint k0 = 0u; k0 < n; k0 += 32u) {
+        barrier();
+        for (uint i = tid; i < 32u * HD; i += 128u) {
+            uint r = i / HD, d = i - r * HD, g = (k0 + r) * ld + h * HD + d;
+            bool inr = k0 + r < n;
+            ks[r * (HD + 1u) + d] = inr ? p.k.v[g] : 0.0;
+            vs[i] = inr ? p.v.v[g] : 0.0;
+        }
+        barrier();
+        bool valid = k0 + lane < n;
+        float s[8];
+        [[unroll]] for (uint r = 0u; r < 8u; r++) s[r] = 0.0;
+        for (uint base = 0u; base < HD; base += 4u) {
+          [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint d = base + j;
+            float kd = ks[lane * (HD + 1u) + d];
+            [[unroll]] for (uint r = 0u; r < 8u; r++) s[r] = fma(qs[(w * HD + d) * 8u + r], kd, s[r]);
+          }
+        }
+        [[unroll]] for (uint r = 0u; r < 8u; r++) {
+            // The first tile always holds key 0, so mn is finite from then on and corr is 0 on the first tile.
+            float mn = max(m[r], warp_max(valid ? s[r] : ninf));
+            float e = valid ? expf_(s[r] - mn) : 0.0;
+            float corr = m[r] == ninf ? 0.0 : expf_(m[r] - mn);
+            l[r] = l[r] * corr + e;
+            m[r] = mn;
+            [[unroll]] for (uint c = 0u; c < 4u; c++) o[r][c] *= corr;
+            ps[(w * 32u + lane) * 8u + r] = e;
+        }
+        barrier();
+        for (uint base = 0u; base < 32u; base += 2u) {
+          [[unroll]] for (uint u = 0u; u < 2u; u++) {
+            uint j = base + u;
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                if (lane + 32u * c >= HD) continue;
+                float vv = vs[j * HD + lane + 32u * c];
+                [[unroll]] for (uint r = 0u; r < 8u; r++) o[r][c] = fma(ps[(w * 32u + j) * 8u + r], vv, o[r][c]);
+            }
+          }
+        }
+    }
+    [[unroll]] for (uint r = 0u; r < 8u; r++) {
+        uint t = q0 + w * 8u + r;
+        float lt = warp_sum(l[r]);
+        if (t >= n) continue;
+        [[unroll]] for (uint c = 0u; c < 4u; c++) if (lane + 32u * c < HD) p.outp.v[t * ld + h * HD + lane + 32u * c] = fdiv(o[r][c], lt);
+    }
+}
