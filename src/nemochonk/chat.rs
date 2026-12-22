@@ -678,6 +678,9 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     gpu_defaults();
     let mut m = NemoModel::new(g)?;
     if let Some(p) = &mmproj {
+        if std::env::var("STRATA_NEMO_VISION_VK").as_deref() == Ok("1") {
+            crate::vision::use_gpu(Some("vulkan".into()), 0, 0);
+        }
         let vp = crate::vision::VisionProjector::open(p)?;
         crate::vision::mmproj::validate_projection(vp.cfg(), m.cfg.n_embd)?;
         m.set_vision(Some(vp));
@@ -703,6 +706,12 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     let max_ctx = m.cfg.n_ctx;
     // numbers the call ids of a request, so they differ across the turns of a conversation
     let turns = std::env::var("STRATA_NEMO_TURNS").as_deref() == Ok("1");
+    // Per-loaded-model LRU. Compare source bytes, never URLs or placeholder IDs.
+    let budget_mib = std::env::var("STRATA_NEMO_IMAGE_CACHE_MIB").ok()
+        .and_then(|s| s.parse::<usize>().ok()).unwrap_or(if turns { 512 } else { 0 });
+    let image_budget = budget_mib.saturating_mul(1 << 20);
+    let mut images = std::collections::VecDeque::<(Vec<u8>, std::sync::Arc<Vec<Vec<f32>>>, usize)>::new();
+    let mut used = 0usize;
     let mut boundary = None;
     let mut seq = 0u64;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
@@ -731,10 +740,31 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                     let bytes = crate::vision::image::load_bytes(src)?;
                     let (iw, ih) = crate::vision::image::dimensions_from_bytes(&bytes)?;
                     let (gw, gh) = vp.count_tokens(iw, ih)?;
-                    let img = crate::vision::image::decode_bytes(&bytes)?;
-                    let pre = vp.preprocess(&img)?;
-                    let rows = vp.encode(&pre)?;
-                    ensure!(rows.len() == gw * gh, "vision encoder returned {} rows, expected {gw}x{gh}", rows.len());
+                    let start = std::time::Instant::now();
+                    let hit = images.iter().position(|entry| entry.0 == bytes);
+                    let rows = if let Some(i) = hit {
+                        let entry = images.remove(i).unwrap();
+                        let rows = entry.1.clone();
+                        images.push_back(entry);
+                        rows
+                    } else {
+                        let img = crate::vision::image::decode_bytes(&bytes)?;
+                        let pre = vp.preprocess(&img)?;
+                        let rows = std::sync::Arc::new(vp.encode(&pre)?);
+                        ensure!(rows.len() == gw * gh, "vision encoder returned {} rows, expected {gw}x{gh}", rows.len());
+                        let size = bytes.capacity() + rows.capacity() * std::mem::size_of::<Vec<f32>>()
+                            + rows.iter().map(|r| r.capacity() * 4).sum::<usize>();
+                        if size <= image_budget {
+                            while used > image_budget - size {
+                                used -= images.pop_front().unwrap().2;
+                            }
+                            images.push_back((bytes, rows.clone(), size));
+                            used += size;
+                        }
+                        rows
+                    };
+                    crate::say!("Nemo vision {}x{} {} rows cache={} {:.1} ms", iw, ih, rows.len(),
+                        if hit.is_some() { "hit" } else { "miss" }, start.elapsed().as_secs_f64()*1000.);
                     let mut seg: Vec<u32> = Vec::with_capacity(gh * (gw + 1));
                     for r in 0..gh {
                         for k in 0..gw { embeds.insert(pos + seg.len(), rows[r * gw + k].clone()); seg.push(IMG); }

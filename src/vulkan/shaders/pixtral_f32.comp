@@ -1,0 +1,34 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// 64 tokens x 64 output channels. Only the original GGUF weights are half.
+// Keep activations and accumulators in float, including shared memory.
+layout(push_constant) uniform P { U32 w; F32 x; F32 y; uint n; uint rows; uint cols; } p;
+shared float xs[64*17], ws[64*17];
+void main() {
+    uint t = gl_LocalInvocationID.x, r = t / 16, c = t % 16;
+    uint a = gl_WorkGroupID.x * 64, b = gl_WorkGroupID.y * 64;
+    vec4 acc[4];
+    for(uint i=0;i<4;i++) acc[i]=vec4(0);
+    for(uint k=0;k<p.cols;k+=16) {
+        barrier();
+        for(uint i=t;i<1024;i+=256) {
+            uint row=i/16, col=i%16;
+            xs[row*17+col] = a+row<p.n ? p.x.v[(a+row)*p.cols+k+col] : 0.;
+        }
+        for(uint i=t;i<512;i+=256) {
+            uint row=i/8, col=(i%8)*2;
+            vec2 v=unpackHalf2x16(p.w.v[((b+row)*p.cols+k+col)/2]);
+            ws[row*17+col]=v.x;
+            ws[row*17+col+1]=v.y;
+        }
+        barrier();
+        [[unroll]] for(uint j=0;j<16;j++) {
+            vec4 w;
+            [[unroll]] for(uint l=0;l<4;l++) w[l]=ws[(c+16*l)*17+j];
+            [[unroll]] for(uint l=0;l<4;l++) acc[l]=fma(vec4(xs[(r+16*l)*17+j]),w,acc[l]);
+        }
+    }
+    for(uint i=0;i<4;i++) if(a+r+16*i<p.n)
+        for(uint j=0;j<4;j++) p.y.v[(a+r+16*i)*p.rows+b+c+16*j]=acc[i][j];
+}

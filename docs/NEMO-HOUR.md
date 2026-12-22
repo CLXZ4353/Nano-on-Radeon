@@ -102,8 +102,7 @@ client edits the assistant reply, the server can restore the recurrent state
 at the preceding tool prompt only when all tokens through that boundary
 match. With cached turns enabled, ordinary chats also save the last prompt
 boundary. An appended image can reuse earlier text. An image in the reused
-prefix must match at every projected embedding position. The vision encoder
-still runs on submitted images. Changed images inside both candidate prefixes
+prefix must match at every projected embedding position. The vision encoder runs on cache misses. Changed images inside both candidate prefixes
 or changed system prompts require fresh processing.
 
 Run `python3 tools/check-nemo-image-cache.py` with Pillow on an idle
@@ -177,3 +176,29 @@ The recorded runs used fresh servers for the vision/full-window series,
 the agent series and Hour. Local artifacts are in the model directory's
 verified-vision, verified-agent and verified-hour folders and BenchMix
 runs/gyro-ddb3861-verified-hour-{173,811}.
+
+## Pixtral image reuse and Vulkan (22 December 2026)
+
+With cached turns, Nemo keeps a per-model LRU of source bytes and projected
+FP32 rows in host memory. Identical encoded bytes can hit across requests
+even after text KV resets. The shared server cache retains image bytes until
+eviction or model unload. Set STRATA_NEMO_IMAGE_CACHE_MIB=0 to disable or
+override the default 512 MiB payload budget. Allocation overhead and active
+prompt rows are separate. Changed URLs are resolved before comparison.
+
+The RX 7800 XT launcher enables STRATA_NEMO_VISION_VK=1. Use 0 for the
+previous encoder path. The Vulkan shader expands original F16 weights,
+keeps activations and accumulation in F32 and uses scalar F32 attention.
+Floating point ordering differs from CPU. Resolution and patch layout are
+unchanged. Check per-row cosine with a local projector and test images:
+
+```bash
+STRATA_NEMO_VISION_VK=1 cargo run --release --example pixtral_parity -- "$NEMO_DIR/mmproj-Nano-95B-A7B-F16.gguf" image.png
+```
+
+On synthetic text and shapes at 1920x1080 the minimum row cosine was
+0.999997785. A separate 1920x1080 red/blue rectangle chat measured
+54.37 / 55.49 / 53.33 seconds before and 27.20 / 0.83 / 0.28 seconds after
+(end to end, first request and two follow-ups). Compilation overlapped part
+of the baseline follow-ups. All three visible answers matched. These are
+single runs, not general accuracy or latency guarantees.

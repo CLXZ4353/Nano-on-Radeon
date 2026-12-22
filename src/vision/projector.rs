@@ -251,7 +251,24 @@ fn encode_pixtral(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Resul
         let weight = model.tensor_as(&format!("{name}.weight"), Some(cols))?;
         anyhow::ensure!(weight.rows == width, "{name} has wrong dimensions");
         let mut y = vec![0.; count * width];
-        matmul(&weight, x, count, &mut y);
+        if std::env::var("STRATA_NEMO_VISION_VK").as_deref() == Ok("1") {
+            // Do not route FP32 activations through the text GEMM's half packing.
+            static OFF: AtomicBool = AtomicBool::new(false);
+            let aligned = weight.ty == GgmlType::F16 && weight.scale == 1.0 && cols % 16 == 0
+                && width % 64 == 0 && x.len() == count * cols && weight.data.len() == width * cols * 2;
+            if !aligned || on_gpu(&OFF, |b| {
+                let w = b.alloc(weight.data.len())?;
+                b.htod(weight.data, &w, 0)?;
+                let input = put(b, x)?;
+                let out = b.alloc(y.len() * 4)?;
+                b.pixtral_f32(w.addr(), input.addr(), out.addr(), count, width, cols)?;
+                get(b, &out, &mut y)
+            }).is_none() {
+                weight.matmul_tiled(x, count, &mut y);
+            }
+        } else {
+            matmul(&weight, x, count, &mut y);
+        }
         let bname = format!("{name}.bias");
         if model.has(&bname) {
             let b = model.tensor(&bname)?;

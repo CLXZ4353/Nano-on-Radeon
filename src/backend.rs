@@ -796,6 +796,9 @@ pub trait Backend: Send {
     /// `ops::rope_vision` of Qwen3-VL tokens in 2x2 merge order (`m` the merge size, `mx` merged blocks a row), x
     /// [n][nh][hd]. n <= 65535.
     fn vit_rope(&self, _x: u64, _n: usize, _nh: usize, _hd: usize, _m: usize, _mx: usize, _base: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_rope not implemented", self.name()) }
+    fn pixtral_f32(&self, _w: u64, _x: u64, _y: u64, _n: usize, _rows: usize, _cols: usize) -> anyhow::Result<()> {
+        anyhow::bail!("Pixtral FP32 unavailable")
+    }
     fn vit_attn(&self, _q: u64, _k: u64, _v: u64, _out: u64, _n: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vision attention not implemented", self.name()) }
     /// Whether `ink_slots` and `ink_ffn_sum_mb` exist here.
     fn ink_pool(&self) -> bool { false }

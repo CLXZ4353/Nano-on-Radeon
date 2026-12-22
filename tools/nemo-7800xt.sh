@@ -29,6 +29,7 @@ for spec in --temp=1.0 --top-p=1.0 --min-p=0.005 --top-k=0 --repeat-penalty=1.0;
 done
 vision=()
 if [[ -f "$dir/mmproj-Nano-95B-A7B-F16.gguf" && "${NEMO_VISION:-1}" != 0 ]]; then
+  export STRATA_NEMO_VISION_VK="${STRATA_NEMO_VISION_VK:-1}"
   vision=(--mmproj "$dir/mmproj-Nano-95B-A7B-F16.gguf")
 fi
 exec target/release/rustingstrata serve --backend vulkan \

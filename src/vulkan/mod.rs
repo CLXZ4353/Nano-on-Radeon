@@ -62,6 +62,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("ink_attn_merge", include_bytes!("spv/ink_attn_merge.spv")),
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
     ("attn_sel", include_bytes!("spv/attn_sel.spv")),
+    ("pixtral_f32", include_bytes!("spv/pixtral_f32.spv")),
     ("vit_attn", include_bytes!("spv/vit_attn.spv")),
     ("vit_attn_cm", include_bytes!("spv/vit_attn_cm.spv")),
     ("vit_norm", include_bytes!("spv/vit_norm.spv")),
@@ -2202,10 +2203,15 @@ impl Backend for Vk {
         let ts = base.powf(-2.0 / (hd / 2) as f32);
         self.run("vit_rope", &[], [n, 1, 1], &[&x, &(nh as u32), &(hd as u32), &(m as u32), &(mx as u32), &ts])
     }
+    fn pixtral_f32(&self, w: u64, x: u64, y: u64, n: usize, rows: usize, cols: usize) -> anyhow::Result<()> {
+        ensure!(rows % 64 == 0 && cols % 16 == 0, "invalid Pixtral tile");
+        self.run("pixtral_f32", &[], [n.div_ceil(64), rows / 64, 1],
+            &[&w, &x, &y, &(n as u32), &(rows as u32), &(cols as u32)])
+    }
     fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         ensure!(hd > 0 && hd <= 128, "vit_attn: head dim {hd} not supported");
         // Cooperative matrices: the head padded to 80 (STRATA_VIT_SCALAR=1 keeps the scalar kernel).
-        if self.0.coop && hd <= 80 && hd % 8 == 0 && std::env::var_os("STRATA_VIT_SCALAR").is_none() {
+        if self.0.coop && std::env::var("STRATA_NEMO_VISION_VK").as_deref() != Ok("1") && hd <= 80 && hd % 8 == 0 && std::env::var_os("STRATA_VIT_SCALAR").is_none() {
             return self.run("vit_attn_cm", &[], [n.div_ceil(64), nh, 1], &[&q, &k, &v, &out, &(n as u32), &(nh as u32), &(hd as u32), &scale]);
         }
         self.run("vit_attn", &[0, hd as u32], [n.div_ceil(32), nh, 1], &[&q, &k, &v, &out, &(n as u32), &(nh as u32), &scale])
