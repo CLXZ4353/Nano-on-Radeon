@@ -2,6 +2,18 @@
 set -eu
 cd "$(dirname "$0")/.."
 dir="${NEMO_DIR:-$HOME/qwen4-strata/models-mistral-gyro}"
+# Vulkan has the specialized long-context kernels. HIP is opt-in.
+backend="${NEMO_BACKEND:-vulkan}"
+case "$backend" in
+  vulkan) ;;
+  hip)
+    export STRATA_NEMO_PROMPT_GPU=0
+    if [[ -n "${ROCM_PATH:-}" ]]; then
+      export LD_LIBRARY_PATH="$ROCM_PATH/lib:$ROCM_PATH/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+    ;;
+  *) echo "NEMO_BACKEND must be vulkan or hip" >&2; exit 2 ;;
+esac
 # Keep host weights file-backed so the OS can reclaim pages as the host KV grows.
 export STRATA_NEMO_RAM="${STRATA_NEMO_RAM:-0}"
 export STRATA_PRELOAD=0 STRATA_DS_GPU_EXPERTS="${STRATA_DS_GPU_EXPERTS:-12.4}" STRATA_NEMO_FAST=1
@@ -32,7 +44,7 @@ if [[ -f "$dir/mmproj-Nano-95B-A7B-F16.gguf" && "${NEMO_VISION:-1}" != 0 ]]; the
   export STRATA_NEMO_VISION_VK="${STRATA_NEMO_VISION_VK:-1}"
   vision=(--mmproj "$dir/mmproj-Nano-95B-A7B-F16.gguf")
 fi
-exec target/release/rustingstrata serve --backend vulkan \
+exec target/release/rustingstrata serve --backend "$backend" \
   "${vision[@]}" \
   --model "$dir/NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf" \
   --addr "${NEMO_ADDR:-127.0.0.1:1235}" --ctx "${NEMO_CTX:-262144}" "${sampling[@]}" "$@"

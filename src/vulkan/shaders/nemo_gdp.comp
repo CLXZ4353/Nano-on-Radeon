@@ -37,21 +37,34 @@ void main() {
     float g = softplus(p.al.v[hd] + p.dtb.v[hd]) * p.a.v[hd];
     if (p.has_min != 0) g = clamp(g, p.dmin, 0.0);
     float e = expf_(g);
-    uint row = (hd * dv + j) * dk;
-    float st[128];
-    STATE_LOOP for (uint i = 0; i < STATE_WIDTH; i++) st[i] = p.state.v[row + i] * e;
-    for (uint step = 0; step < r; step++) {
-        float d = 0.0;
-        STATE_LOOP for (uint i = 0; i < STATE_WIDTH; i++) d += st[i] * ks[step][i];
-        float vv = p.mixed.v[h * dk * (1 + r) + step * h * dv + hd * dv + j];
-        float delta = (vv - d) * sigmoid(p.be.v[step * h + hd]);
-        STATE_LOOP for (uint i = 0; i < STATE_WIDTH; i++) st[i] += delta * ks[step][i];
-    }
+    // Lanes outside dv contribute zero to the RMS sum and own no state.
+#ifndef NEMO_FIXED
     float res = 0.0;
-    STATE_LOOP for (uint i = 0; i < STATE_WIDTH; i++) { res += st[i] * qs[i]; p.state.v[row + i] = st[i]; }
-    res *= p.scale;
-    // Gate first, then the RMS norm over the head's value width and its weight.
-    res *= silu(p.gt.v[hd * dv + j]);
+    if (j < dv) {
+#endif
+        uint row = (hd * dv + j) * dk;
+        float st[128];
+        STATE_LOOP for (uint i = 0; i < STATE_WIDTH; i++) st[i] = p.state.v[row + i] * e;
+        for (uint step = 0; step < r; step++) {
+            float d = 0.0;
+            STATE_LOOP for (uint i = 0; i < STATE_WIDTH; i++) d += st[i] * ks[step][i];
+            float vv = p.mixed.v[h * dk * (1 + r) + step * h * dv + hd * dv + j];
+            float delta = (vv - d) * sigmoid(p.be.v[step * h + hd]);
+            STATE_LOOP for (uint i = 0; i < STATE_WIDTH; i++) st[i] += delta * ks[step][i];
+        }
+#ifdef NEMO_FIXED
+        float res = 0.0;
+#endif
+        STATE_LOOP for (uint i = 0; i < STATE_WIDTH; i++) { res += st[i] * qs[i]; p.state.v[row + i] = st[i]; }
+        res *= p.scale;
+        // Gate first, then the RMS norm over the head's value width and its weight.
+        res *= silu(p.gt.v[hd * dv + j]);
+#ifndef NEMO_FIXED
+    }
+#endif
     float ms = block_sum(res * res) / float(dv);
+#ifndef NEMO_FIXED
+    if (j < dv)
+#endif
     p.o.v[hd * dv + j] = res * fdiv(1.0, sqrt_(ms + p.eps)) * p.norm.v[hd * dv + j];
 }

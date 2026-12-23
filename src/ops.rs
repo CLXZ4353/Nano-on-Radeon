@@ -123,17 +123,120 @@ pub fn rope_mrope(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 
     }
 }
 
+// Each key serves all query heads. Pack one query once and vectorize across
+// heads, preserving the original accumulation order within each dot product.
+pub(crate) fn pack_heads<const H: usize>(q: &[f32], width: usize) -> Vec<[f32; H]> {
+    debug_assert_eq!(q.len(), width * H);
+    (0..width).map(|i| std::array::from_fn(|h| q[h * width + i])).collect()
+}
+
+#[inline]
+fn head_dots<const H: usize>(q: &[[f32; H]], key: &[f32]) -> [f32; H] {
+    debug_assert_eq!(q.len(), key.len());
+    let mut scores = [0.0; H];
+    for (row, &k) in q.iter().zip(key) {
+        for h in 0..H { scores[h] += row[h] * k; }
+    }
+    scores
+}
+
+// Four independent sums hide add latency and share the packed query.
+// Keep the original order of operations within each head.
+#[inline]
+fn four_keys<const H: usize>(q: &[[f32; H]], keys: [&[f32]; 4]) -> [[f32; H]; 4] {
+    let mut scores = [[0.0; H]; 4];
+    let [a, b, c, d] = keys;
+    for (row, (((&a, &b), &c), &d)) in q.iter().zip(a.iter().zip(b).zip(c).zip(d)) {
+        for (sum, k) in scores.iter_mut().zip([a, b, c, d]) {
+            for h in 0..H { sum[h] += row[h] * k; }
+        }
+    }
+    scores
+}
+
+#[inline]
+pub(crate) fn packed_dots<'a, const H: usize>(
+    q: &[[f32; H]], n: usize, key: impl Fn(usize) -> &'a [f32], mut emit: impl FnMut(usize, [f32; H]),
+) {
+    let mut i = 0;
+    while i + 4 <= n {
+        for row in four_keys(q, std::array::from_fn(|j| key(i + j))) {
+            emit(i, row);
+            i += 1;
+        }
+    }
+    for j in i..n { emit(j, head_dots(q, key(j))); }
+}
+
+/// A group of query heads sharing one KV head. The offset maps each visible
+/// position to its row in both caches, including sparse and interleaved rows.
+pub(crate) fn grouped_attention<const H: usize>(
+    query: &[f32], out: &mut [f32], k: &[f32], v: &[f32], n: usize, scale: f32,
+    offset: impl Fn(usize) -> usize, normalize: impl Fn(&mut [f32]),
+) {
+    let width = query.len() / H;
+    let packed = pack_heads::<H>(query, width);
+    let mut scores = vec![0.0; H * n];
+    packed_dots(&packed, n, |i| {
+        let start = offset(i);
+        &k[start..start + width]
+    }, |i, row| {
+        for (h, s) in row.into_iter().enumerate() { scores[h * n + i] = s * scale; }
+    });
+    for row in scores.chunks_exact_mut(n) { normalize(row); }
+    for i in 0..n {
+        let start = offset(i);
+        let value = &v[start..start + width];
+        for (h, row) in out.chunks_exact_mut(width).enumerate() {
+            let w = scores[h * n + i];
+            for (x, y) in row.iter_mut().zip(value) { *x += w * y; }
+        }
+    }
+}
+
 /// Indices of the `k` largest values, descending; ties go to the lower index.
 pub fn top_k(p: &[f32], k: usize) -> Vec<usize> {
+    if k == 0 { return Vec::new(); }
     let mut idx: Vec<usize> = (0..p.len()).collect();
-    idx.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
-    idx.truncate(k);
+    // Break ties during selection too, so tied experts at the cutoff keep their original order.
+    let rank = |&a: &usize, &b: &usize| p[b].total_cmp(&p[a]).then(a.cmp(&b));
+    if k < idx.len() {
+        idx.select_nth_unstable_by(k, rank);
+        idx.truncate(k);
+    }
+    idx.sort_unstable_by(rank);
     idx
 }
 
 /// Index of the largest value; the first one on ties (same order as `top_k`).
 pub fn argmax(x: &[f32]) -> usize {
-    (1..x.len()).fold(0, |b, i| if x[i].total_cmp(&x[b]).is_gt() { i } else { b })
+    if x.len() < 128 || x.len() > u32::MAX as usize {
+        return (1..x.len()).fold(0, |b, i| if x[i].total_cmp(&x[b]).is_gt() { i } else { b });
+    }
+    // Same signed integer ordering as f32::total_cmp, including signed
+    // zeros and NaNs. Independent lanes let LLVM vectorize the vocabulary scan.
+    let key = |v: f32| {
+        let bits = v.to_bits() as i32;
+        bits ^ (((bits >> 31) as u32 >> 1) as i32)
+    };
+    let mut best = [i32::MIN; 16];
+    let mut ids = [0u32; 16];
+    let mut blocks = x.chunks_exact(16);
+    for (i, row) in blocks.by_ref().enumerate() {
+        for j in 0..16 {
+            let k = key(row[j]);
+            if k > best[j] {
+                best[j] = k;
+                ids[j] = (16 * i + j) as u32;
+            }
+        }
+    }
+    let mut winner = 0;
+    for j in 1..16 {
+        if best[j] > best[winner] || (best[j] == best[winner] && ids[j] < ids[winner]) { winner = j; }
+    }
+    let start = x.len() - blocks.remainder().len();
+    (start..x.len()).fold(ids[winner] as usize, |b, i| if x[i].total_cmp(&x[b]).is_gt() { i } else { b })
 }
 
 const NON_FINITE: &str = "the forward pass produced NaN or infinite logits";
@@ -309,19 +412,7 @@ impl Sampler {
         let lo = m - 21.0 * self.temp;
         let mut c: Vec<(usize, f32)> = adj.drain(..).filter(|x| x.1 >= lo)
             .map(|(i, l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
-        c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        if self.top_k > 0 { c.truncate(self.top_k); }
-        let total: f32 = c.iter().map(|x| x.1).sum();
-        let (mut acc, mut n) = (0.0, c.len());
-        for (j, x) in c.iter().enumerate() {
-            acc += x.1;
-            if acc >= self.top_p * total { n = j + 1; break; }
-        }
-        c.truncate(n);
-        if self.min_p > 0.0 {
-            let w = self.min_p.powf(1.0 / self.temp);
-            c.retain(|x| x.1 >= w);
-        }
+        self.filter_candidates(&mut c);
         Some(c)
     }
 
@@ -508,18 +599,31 @@ impl Sampler {
         // same subtraction and exponential at the cutoff as the full path.
         if self.temp == 1.0 && self.top_p == 1.0 && self.min_p >= 0.005 {
             let mut kept = Vec::new();
-            for (id, &logit) in logits.iter().enumerate() {
-                let x = logit - m;
-                if x > -6.0 {
-                    let weight = x.exp();
-                    if weight >= self.min_p { kept.push((id, weight)); }
+            // Most blocks have no candidate near the maximum. Test them
+            // in parallel lanes and evaluate exp only for surviving logits.
+            for (block, row) in logits.chunks(16).enumerate() {
+                if row.len() == 16 {
+                    let mut any = false;
+                    for &x in &row[..16] { any |= x - m > -6.0; }
+                    if !any { continue; }
+                }
+                for (j, &logit) in row.iter().enumerate() {
+                    let x = logit - m;
+                    if x > -6.0 {
+                        let weight = x.exp();
+                        if weight >= self.min_p { kept.push((16 * block + j, weight)); }
+                    }
                 }
             }
             // Below 2^16 the f32 sum advances for every weight >= 0.005,
             // so the original top_p loop cannot cut inside this prefix.
             if kept.len() < 65536 {
-                kept.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                if self.top_k > 0 { kept.truncate(self.top_k); }
+                let rank = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+                if self.top_k > 0 && self.top_k < kept.len() {
+                    kept.select_nth_unstable_by(self.top_k, rank);
+                    kept.truncate(self.top_k);
+                }
+                kept.sort_unstable_by(rank);
                 return kept;
             }
         }
@@ -527,8 +631,18 @@ impl Sampler {
         // Tokens below e^-20 of the best one are dropped first so only a few are sorted, not the whole vocabulary.
         let mut c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo)
             .map(|(i, &l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
-        c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        if self.top_k > 0 { c.truncate(self.top_k); }
+        self.filter_candidates(&mut c);
+        c
+    }
+
+    // Full logits and GPU shortlists must use identical cutoff and tie rules.
+    fn filter_candidates(&self, c: &mut Vec<(usize, f32)>) {
+        let rank = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        if self.top_k > 0 && self.top_k < c.len() {
+            c.select_nth_unstable_by(self.top_k, rank);
+            c.truncate(self.top_k);
+        }
+        c.sort_unstable_by(rank);
         let total: f32 = c.iter().map(|x| x.1).sum();
         let (mut acc, mut n) = (0.0, c.len());
         for (j, x) in c.iter().enumerate() {
@@ -542,7 +656,6 @@ impl Sampler {
             let w = self.min_p.powf(1.0 / self.temp);
             c.retain(|x| x.1 >= w);
         }
-        c
     }
 
     /// A token drawn from `c` in proportion to the weights.
@@ -569,6 +682,99 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argmax_preserves_first_total_order_maximum() {
+        for n in 120..161 {
+            let mut x = vec![f32::from_bits(u32::MAX); n];
+            assert_eq!(argmax(&x), 0);
+            for v in [f32::NEG_INFINITY, -0.0, 0.0, 3.0, f32::INFINITY, f32::NAN] {
+                x[n - 1] = v;
+                assert_eq!(argmax(&x), n - 1);
+                x[32] = v;
+                x[15] = v;
+                assert_eq!(argmax(&x), 15);
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_attention_matches_independent_heads() {
+        fn check<const H: usize>(width: usize) {
+            let make = |n, f: f32| (0..n).map(|i| (i as f32 * f).sin()).collect::<Vec<_>>();
+            let q = make(H * width, 0.031);
+            let k = make(256 * width, 0.023);
+            let v = make(256 * width, 0.017);
+            let scale = 1.0 / (width as f32).sqrt();
+            let offset = |i: usize| (i * 3 + 1) * width;
+            for n in [1, 3, 4, 64, 65, 66, 67] {
+                let mut out = vec![0.0; q.len()];
+                grouped_attention::<H>(&q, &mut out, &k, &v, n, scale, offset, softmax);
+                for (qh, got) in q.chunks_exact(width).zip(out.chunks_exact(width)) {
+                    let mut scores: Vec<_> = (0..n).map(|i| {
+                        qh.iter().zip(&k[offset(i)..]).map(|(x, y)| x * y).sum::<f32>() * scale
+                    }).collect();
+                    softmax(&mut scores);
+                    let mut want = vec![0.0; width];
+                    for (i, w) in scores.into_iter().enumerate() {
+                        for (x, y) in want.iter_mut().zip(&v[offset(i)..]) { *x += w * y; }
+                    }
+                    assert_eq!(got, want);
+                }
+            }
+        }
+        check::<4>(256);
+        check::<16>(256);
+    }
+
+    #[test]
+    fn packed_scores_match_scalar_attention_and_indexer() {
+        fn check<const H: usize>(width: usize) {
+            let query: Vec<_> = (0..H * width).map(|i| (i as f32 * 0.031).sin()).collect();
+            let packed = pack_heads::<H>(&query, width);
+            let key = |i: usize| &query[i..i + width];
+            for n in 0..12 {
+                let mut count = 0;
+                packed_dots(&packed, n, key, |i, row| {
+                    assert_eq!(i, count);
+                    count += 1;
+                    for (score, q) in row.iter().zip(query.chunks_exact(width)) {
+                        let want: f32 = q.iter().zip(key(i)).map(|(a, b)| a * b).sum();
+                        assert_eq!(score.to_bits(), want.to_bits());
+                    }
+                });
+                assert_eq!(count, n);
+            }
+        }
+        check::<4>(128);
+        check::<16>(256);
+    }
+
+    #[test]
+    fn top_k_matches_full_sort_at_the_cutoff() {
+        let special = [0.0, -0.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 0.5, 0.5];
+        for n in [0, 1, 8, 128, 256, 4096] {
+            let p: Vec<_> = (0..n).map(|i| special[(i * 13) % special.len()]).collect();
+            let mut ids: Vec<_> = (0..n).collect();
+            ids.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
+            for k in [0, 1, 8, 32, n / 2, n, n + 1] {
+                assert_eq!(top_k(&p, k), &ids[..k.min(n)]);
+            }
+        }
+    }
+
+    #[test]
+    fn sampling_top_k_matches_sorted_weights() {
+        let logits: Vec<_> = (0..4096).map(|i| (i * 13 % 97) as f32 / 10.0).collect();
+        let mut sampler = Sampler { temp: 0.8, ..Sampler::greedy() };
+        let mut full = sampler.cands(&logits);
+        full.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        for k in [1, 20, 64, 4096, 4097] {
+            sampler.top_k = k;
+            assert_eq!(sampler.cands(&logits), &full[..k.min(full.len())]);
+        }
+    }
+
 
     #[test]
     fn nano_sampling_matches_full_sort() {

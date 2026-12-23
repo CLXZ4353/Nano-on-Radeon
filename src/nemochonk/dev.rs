@@ -37,6 +37,8 @@ pub(super) enum Route {
 }
 
 pub(super) struct NemoDev {
+    /// HIP runs dense attention on device and uses host selection past top_k.
+    pub cache_rows: usize,
     pub route_buf: Option<RouteBuffer>,
     pub n: usize,
     pub xs: Buf,
@@ -569,10 +571,11 @@ impl Prompt {
         Some((lg, la))
     }
 
-    pub fn finish(&self, d: &Dev, nd: &NemoDev, il: usize, up: &Mat, lat: &[Vec<f32>]) -> Option<()> {
+    pub fn finish(&self, d: &Dev, nd: &NemoDev, il: usize, up: &Mat, lat: &[f32]) -> Option<()> {
         let hc = &nd.layers[il].ffn.as_ref()?.hc;
         let w = d.tensor(up.gpu?);
-        be(d).put(&lat.concat(), &self.b, 4*self.n*self.nt).ok()?;
+        debug_assert_eq!(lat.len(), self.nt * up.cols);
+        be(d).put(lat, &self.b, 4*self.n*self.nt).ok()?;
         be(d).gemm_dense(w, self.nt, self.at(4), up.cols, self.at(5), self.n, 0).ok()?;
         be(d).nemo_prompt_write(self.at(0), hc.mix(), hc.write(), self.at(5), self.at(6), self.n, self.nt).ok()
     }

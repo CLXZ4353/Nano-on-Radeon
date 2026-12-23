@@ -3,6 +3,9 @@
 set -euo pipefail
 ROOT="$HOME/rustingstrata-fix"
 export NEMO_DIR="${NEMO_DIR:-$HOME/Desktop/mistral5/ddb3861}"
+# RX 7800 XT defaults. The launcher enables fast decode and GPU prefill.
+export NEMO_BACKEND="${NEMO_BACKEND:-vulkan}"
+export NEMO_LONG_OPT="${NEMO_LONG_OPT:-1}"
 # Preserve FP16 KV. Split residency requires extra private RAM at load time.
 export STRATA_NEMO_TURNS="${STRATA_NEMO_TURNS:-1}"
 export STRATA_NEMO_SPLIT="${STRATA_NEMO_SPLIT:-1}"
