@@ -88,15 +88,59 @@ pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> Result<String> {
     Ok(s)
 }
 
+/// Track the raw JSON prefix sent for one [TOOL_CALLS] body. Keep the outer closing
+/// brace until parse_calls accepts the entire reply, including any parallel calls.
+#[derive(Default)]
+struct CallStream {
+    sent: usize,
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+}
+
+impl CallStream {
+    fn delta(&mut self, seq: u64, index: usize, body: &str, tools: &[Json]) -> Option<serde_json::Value> {
+        use serde_json::json;
+        let (name, args) = body.split_once(ARGS)?;
+        let (name, args) = (name.trim(), args.trim_start());
+        let first = self.sent == 0;
+        if first && (!args.starts_with('{') || !known_tool(name, tools)) { return None; }
+
+        let start = self.sent;
+        for byte in args[start..].bytes() {
+            match byte {
+                _ if self.escaped => self.escaped = false,
+                b'\\' if self.quoted => self.escaped = true,
+                b'"' => self.quoted = !self.quoted,
+                b'{' if !self.quoted => self.depth += 1,
+                b'}' if !self.quoted && self.depth == 1 => break,
+                b'}' if !self.quoted => self.depth -= 1,
+                _ => {}
+            }
+            self.sent += 1;
+        }
+        let piece = &args[start..self.sent];
+        if first {
+            Some(json!({"index": index, "id": format!("call_{seq}_{index}"), "type": "function",
+                "function": {"name": name, "arguments": piece}}))
+        } else {
+            (!piece.is_empty()).then(|| json!({"index": index, "function": {"arguments": piece}}))
+        }
+    }
+}
+
+fn known_tool(name: &str, tools: &[Json]) -> bool {
+    tools.is_empty() || tools.iter().any(|t| t.get("function").get("name").as_str() == Some(name))
+}
+
 /// The calls of a reply, one `name[ARGS]{json}` body each (the text after each `[TOOL_CALLS]` token): (name,
 /// arguments) each. None when a body has no `[ARGS]`, names a tool outside `tools` (all names allowed when empty), or
 /// its arguments are not a JSON object; only the first call when `parallel` is false.
 pub fn parse_calls(bodies: &[String], tools: &[Json], parallel: bool) -> Option<Vec<(String, String)>> {
-    let known = |n: &str| tools.is_empty() || tools.iter().any(|t| t.get("function").get("name").as_str() == Some(n));
     let calls: Option<Vec<_>> = bodies.iter().take(if parallel { usize::MAX } else { 1 }).map(|b| {
         let (name, args) = b.split_once(ARGS)?;
         let (name, args) = (name.trim(), args.trim());
-        (known(name) && serde_json::from_str::<serde_json::Value>(args).is_ok_and(|v| v.is_object())).then(|| (name.to_string(), args.to_string()))
+        (known_tool(name, tools) && serde_json::from_str::<serde_json::Value>(args).is_ok_and(|v| v.is_object())).then(|| (name.to_string(), args.to_string()))
     }).collect();
     calls.filter(|c| !c.is_empty())
 }
@@ -801,15 +845,27 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let mut hold = crate::chat::Hold::new(false, q.stop.clone());
         let mut alive = std::time::Instant::now();
         let tools = q.tool_calls && !q.tools.is_empty();
+        let mut streams = Vec::<CallStream>::new();
         let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
         let (out, stopped) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
             Part::Think => {
                 reasoning += s;
                 !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
             }
-            // held back until the reply ends: the calls go out parsed
             Part::Call => {
-                if s.is_empty() { bodies.push(String::new()); } else { *bodies.last_mut().unwrap() += s; }
+                if s.is_empty() {
+                    bodies.push(String::new());
+                    if q.stream && tools && (q.parallel_tool_calls || bodies.len() == 1) {
+                        streams.push(CallStream::default());
+                    }
+                } else {
+                    let k = bodies.len() - 1;
+                    bodies[k] += s;
+                    if let Some(stream) = streams.get_mut(k)
+                        && let Some(delta) = stream.delta(seq, k, &bodies[k], &q.tools) {
+                        return write!(c, "data: {}\n\n", chunk(json!({"tool_calls": [delta]}), None)).is_ok();
+                    }
+                }
                 !q.stream || crate::serve::held(c, &mut alive)
             }
             Part::Text => {
@@ -828,6 +884,9 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
         let calls_json = |calls: &[(String, String)], stream: bool| -> Vec<serde_json::Value> {
             calls.iter().enumerate().map(|(k, (f, a))| {
+                if stream && streams[k].sent > 0 {
+                    return json!({"index": k, "function": {"arguments": &a[streams[k].sent..]}});
+                }
                 let mut c = json!({"id": format!("call_{seq}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
                 if stream { c["index"] = k.into(); }
                 c
@@ -1028,6 +1087,54 @@ mod tests {
         assert_eq!(parse_calls(&bodies, &[], true), Some(vec![("get_weather".into(), r#"{"city": "München"}"#.into()), ("ping".into(), "{}".into())]));
         // [TOOL_CALLS] also ends the reasoning
         assert_eq!(split(&tok, "[THINK]r[TOOL_CALLS]f[ARGS]{}"), [(Part::Think, "r".into()), (Part::Call, "f[ARGS]{}".into())]);
+    }
+
+    #[test]
+    fn native_argument_deltas_preserve_raw_json() {
+        let tools = tools(r#"[{"type":"function","function":{"name":"write","parameters":{}}}]"#);
+        let args = r#"{"path":"a","content":"first\n\"} München \\ \u2603 [ARGS] second","extra":[{"n":1.0}] }"#;
+        let mut stream = CallStream::default();
+        let mut body = String::new();
+        let mut received = String::new();
+        let mut started = false;
+        // Split even the marker and escape sequences across callbacks.
+        for ch in format!(" write [ARGS]  {args}  ").chars() {
+            body.push(ch);
+            if let Some(delta) = stream.delta(7, 1, &body, &tools) {
+                assert_eq!(delta["index"], 1);
+                if !started {
+                    assert_eq!(delta["id"], "call_7_1");
+                    assert_eq!(delta["type"], "function");
+                    assert_eq!(delta["function"]["name"], "write");
+                    started = true;
+                } else {
+                    assert!(delta.get("id").is_none() && delta["function"].get("name").is_none());
+                }
+                received += delta["function"]["arguments"].as_str().unwrap();
+            }
+            if body.ends_with("first") || body.ends_with("München") {
+                assert!(received.ends_with(if ch == 't' { "first" } else { "München" }));
+                assert!(parse_calls(&[body.clone()], &tools, true).is_none());
+            }
+        }
+        let calls = parse_calls(&[body], &tools, true).unwrap();
+        assert_eq!(received, &args[..args.len() - 1]);
+        received += &calls[0].1[stream.sent..];
+        assert_eq!(received, args);
+    }
+
+    #[test]
+    fn native_invalid_calls_never_complete_in_stream() {
+        let tools = tools(r#"[{"type":"function","function":{"name":"edit","parameters":{}}}]"#);
+        for body in ["unknown[ARGS]{}", "edit[ARGS][]", "edit[AR"] {
+            assert!(CallStream::default().delta(1, 0, body, &tools).is_none());
+        }
+        for body in [r#"edit[ARGS]{"text":"unfinished"#, "edit[ARGS]{} trailing", "edit[ARGS]{bad}"] {
+            let delta = CallStream::default().delta(1, 0, body, &tools).unwrap();
+            let sent = delta["function"]["arguments"].as_str().unwrap();
+            assert!(serde_json::from_str::<serde_json::Value>(sent).is_err());
+            assert!(parse_calls(&[body.into()], &tools, true).is_none());
+        }
     }
 
     #[test]
