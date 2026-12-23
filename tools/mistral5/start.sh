@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Mistral Nano 5 Gyro-M-Fast, Vulkan RX 7800 XT.
+# Mistral Nano 5 Gyro-M-Fast, Radeon.
 set -euo pipefail
-ROOT="$HOME/rustingstrata-fix"
-export NEMO_DIR="${NEMO_DIR:-$HOME/Desktop/mistral5/ddb3861}"
-# RX 7800 XT defaults. The launcher enables fast decode and GPU prefill.
+ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
+export NEMO_DIR="${NEMO_DIR:-$HOME/models/mistral-nano}"
+# The launcher enables fast decode and GPU prefill.
 export NEMO_BACKEND="${NEMO_BACKEND:-vulkan}"
 export NEMO_LONG_OPT="${NEMO_LONG_OPT:-1}"
 # Preserve FP16 KV. Split residency requires extra private RAM at load time.
@@ -31,9 +31,9 @@ if [[ -n $(ss -H -ltn "sport = :$PORT") ]]; then
   echo "Porta $PORT occupata. Controlla $log se il modello si sta caricando." >&2
   exit 1
 fi
-[[ -x "$ROOT/target/release/rustingstrata" && -x "$ROOT/tools/nemo-7800xt.sh" ]] || { echo "Build o launcher mancante in $ROOT" >&2; exit 1; }
+[[ -x "$ROOT/target/release/rustingstrata" && -x "$ROOT/tools/nemo-radeon.sh" ]] || { echo "Build o launcher mancante in $ROOT" >&2; exit 1; }
 unset STRATA_NEMO_TOKEN_TRACE STRATA_NEMO_LEGACY_IO STRATA_DS_PROF STRATA_VK_PROF
-setsid nohup "$ROOT/tools/nemo-7800xt.sh" >>"$log" 2>&1 </dev/null 9>&- &
+setsid nohup "$ROOT/tools/nemo-radeon.sh" >>"$log" 2>&1 </dev/null 9>&- &
 pid=$!
 echo "Avvio su $url/v1. Log in $log"
 for i in {1..360}; do

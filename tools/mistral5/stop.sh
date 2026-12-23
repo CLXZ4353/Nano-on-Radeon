@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export NEMO_DIR="${NEMO_DIR:-$HOME/Desktop/mistral5/ddb3861}"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
+export NEMO_DIR="${NEMO_DIR:-$HOME/models/mistral-nano}"
 PORT=${PORT:-1234}
 [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || exit 2
 model="$NEMO_DIR/NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf"
 for pid in $(pgrep -u "$UID" -x rustingstrata || true); do
   exe=$(readlink "/proc/$pid/exe" || true)
-  [[ ${exe%" (deleted)"} == "$HOME/rustingstrata-fix/target/release/rustingstrata" ]] || continue
+  [[ ${exe%" (deleted)"} == "$ROOT/target/release/rustingstrata" ]] || continue
   mapfile -d '' -t args <"/proc/$pid/cmdline" || continue
   [[ ${args[1]:-} == serve ]] || continue
   selected_model='' selected_addr=''

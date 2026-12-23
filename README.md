@@ -1,8 +1,8 @@
 # Nano on Radeon
 
-![Rust](https://img.shields.io/badge/Rust-native-292524) ![Vulkan](https://img.shields.io/badge/Vulkan-RADV-A41E22) ![GPU](https://img.shields.io/badge/Radeon-16%20GiB-BA2025) ![Context](https://img.shields.io/badge/context-262%2C144-146B63)
+![Rust](https://img.shields.io/badge/Rust-native-292524) ![Vulkan](https://img.shields.io/badge/Vulkan-RADV-A41E22) ![Context](https://img.shields.io/badge/context-262%2C144-146B63)
 
-**Run Mistral Nano locally on a 16 GB Radeon.** This independent fork of
+**Run Mistral Nano locally on AMD Radeon GPUs.** This independent fork of
 [RustingStrata](https://github.com/RustingStudio/RustingStrata) focuses on long-context
 GGUF inference on Linux. It splits a 95B mixture-of-experts model between system RAM
 and VRAM and serves text and images through an OpenAI-compatible endpoint.
@@ -30,6 +30,14 @@ The original author does not maintain this fork.
 
 ## Hardware and launch
 
+The launcher uses Vulkan by default and lets the engine size the GPU weight
+budget from available VRAM. Set `STRATA_DS_GPU_EXPERTS` to override the
+budget in decimal GB. System RAM, context size and the vision projector
+also affect whether the model fits. Set `NEMO_CTX` to reduce context size.
+HIP is optional with `NEMO_BACKEND=hip` and an installed HIP runtime.
+
+The measurements above used this configuration.
+
 - AMD Radeon RDNA 3 GPU with 16 GiB VRAM, Vulkan via Mesa RADV
 - AMD x86-64 CPU with 8 cores and 16 threads, 30 GiB usable RAM, SATA SSD
 - Linux x86-64, Rust release build
@@ -41,22 +49,21 @@ Build from this branch with Git and Rust installed and a working Vulkan driver. 
 `mmproj-Nano-95B-A7B-F16.gguf`. Weights are supplied separately.
 
 ```bash
-git clone https://github.com/CLXZ4353/Nano-on-Radeon.git "$HOME/rustingstrata-fix"
-cd "$HOME/rustingstrata-fix"
+git clone https://github.com/CLXZ4353/Nano-on-Radeon.git
+cd Nano-on-Radeon
 cargo build --release --bin rustingstrata
-export NEMO_DIR="$HOME/qwen4-strata/models-mistral-gyro"
+export NEMO_DIR="$HOME/models/mistral-nano"
 export NEMO_ADDR=127.0.0.1:1234
 export STRATA_NEMO_TURNS=1
-tools/nemo-7800xt.sh
+tools/nemo-radeon.sh
 ```
 
 Check `curl http://127.0.0.1:1234/health` from another terminal. Look for
 `status=ok` and `max_context=262144`. Send OpenAI-compatible requests to
 `/v1/chat/completions`. The foreground launcher defaults to port 1235 if
 `NEMO_ADDR` is unset. Set `NEMO_VISION=0` to skip the projector. The optional
-desktop helpers in `tools/mistral5/` assume a checkout at
-`$HOME/rustingstrata-fix`, port 1234 and both GGUF files in
-`$HOME/Desktop/mistral5/ddb3861` unless you set `NEMO_DIR`. The desktop
+desktop helpers in `tools/mistral5/` use port 1234 and expect both GGUF files in
+`$HOME/models/mistral-nano` unless you set `NEMO_DIR`. The desktop
 launcher enables cached turns and split residency by default. Allow about
 25 GiB of available host RAM at startup or set `STRATA_NEMO_SPLIT=0`.
 
@@ -155,7 +162,7 @@ curl -sS http://127.0.0.1:1234/v1/chat/completions \
 
 | Area | Source |
 | --- | --- |
-| Radeon profile | [Launcher](tools/nemo-7800xt.sh) |
+| Radeon profile | [Launcher](tools/nemo-radeon.sh) |
 | Host cache and routing | [Forward pass](src/nemochonk/forward.rs) |
 | GPU execution | [Device operations](src/nemochonk/dev.rs) |
 | Sparse attention | [Parallel softmax](src/vulkan/shaders/nemo_split.comp) |
